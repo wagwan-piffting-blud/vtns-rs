@@ -1,0 +1,27 @@
+# Builds all 8 targets on every push and pull request; every push to main is
+# also signed, notarized and released as vYYYY.MM.DD. The steps are in
+# wagwan-piffting-blud/ttsbuild, which this repo carries as its ttsbuild
+# submodule; that repo's engine.yml lists the secrets it needs.
+#
+# Nothing is rendered here: the check and the Mac slice check both read the
+# voices from ../all_voices, which is not in the repo. Run
+# `pwsh -File build_targets.ps1 -NoBuild -Check` locally on a release's binaries.
+name: build
+
+on:
+    push:
+        branches: [main]
+    pull_request:
+    workflow_dispatch:
+
+permissions:
+    contents: write
+
+concurrency:
+    group: build-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+    cancel-in-progress: true
+
+jobs:
+    build:
+        uses: wagwan-piffting-blud/ttsbuild/.github/workflows/engine.yml@main
+        secrets: inherit
