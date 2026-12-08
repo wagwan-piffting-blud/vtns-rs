@@ -27,4 +27,7 @@ jobs:
         uses: wagwan-piffting-blud/ttsbuild/.github/workflows/engine.yml@main
         with:
             gui_dir: gui
+            # Keeps the GUI's ~225 dependency crates between runs on Windows
+            # and macOS, where macOS compiles each twice for the universal app.
+            sccache: true
         secrets: inherit
