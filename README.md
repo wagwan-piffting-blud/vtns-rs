@@ -29,7 +29,8 @@ See the built-in help:
 Some examples:
 
 ```sh
-./vtpaul "Hello world." -o hello.wav
+./vtpaul "Hello world."                       # plays it
+./vtpaul --voice kate --rate 3 "Hello world." hello.wav
 ./vtpaul --voice julie --rate 120 -f story.txt -o story.wav
 ./vtpaul --voice violeta --data "/path/to/Violeta" "Hola a todos."
 ```
@@ -46,7 +47,7 @@ The voice data is looked up in this order: the `--data` folder, the `VTPAUL_DATA
 
 The folder must contain `data-<voice>` and `data-common`, as a VoiceText install does; on Linux and macOS, copy those two folders from a Windows install into one of the default folders, or point `--data` at them.
 
-Without `-o` the audio is played. `--format` writes WAV (default), 8-bit WAV, A-law/µ-law WAV, AU, raw PCM, A-law, µ-law or Dialogic ADPCM. Pitch, rate, volume, pauses and emphasis have the same ranges and defaults as the original engine. VTML tags in the text are supported.
+Without an output file (`-o`, or a last word ending in `.wav`) the audio is played, on Windows, macOS (`afplay`) and Linux (`pw-play`, `paplay` or `aplay`). `--format` writes WAV (default), 8-bit WAV, A-law/µ-law WAV, AU, raw PCM, A-law, µ-law or Dialogic ADPCM. `--rate` and `--pitch` take -10 to 10 (0 normal, rate 10 three times as fast), the scales every ttsbuild engine's CLI shares, or the original engine's own ranges (rate 50 to 400, pitch 50 to 200, 100 normal); `--volume`, pauses and emphasis have the original's ranges and defaults. VTML tags in the text are supported.
 
 ## The GUI
 

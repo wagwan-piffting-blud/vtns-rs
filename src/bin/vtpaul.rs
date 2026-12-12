@@ -1,3 +1,6 @@
+#[path = "../../ttsbuild/ttsvoice/cli.rs"]
+mod cli;
+
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::Instant;
@@ -170,15 +173,17 @@ fn peak_rss_kb() -> Option<u64> {
     }
 }
 
-const CLI_USAGE: &str = "usage: vtpaul [options] [text ...]
-  The text comes from the arguments, from -f, or from stdin. Without -o the audio is played.
+const CLI_USAGE: &str = "usage: vtpaul [options] [text ...] [out.wav]
+  The text comes from the arguments, from -f, or from stdin. Without an output file
+  (-o, or a last word ending in .wav) the audio is played.
 
   -o, --out FILE           write the audio to FILE (- for stdout)
   -f, --file FILE          read the text from FILE (- for stdin)
       --play               play the audio, also when -o is given
-      --pitch N            50..200 (engine default 100)
-      --rate N             speaking rate, 50..400 (default 100); --speed is the same
-      --volume N           0..500 (default 100)
+      --pitch N            -10..10 (0 normal), or the engine's own 50..200 (100 normal)
+      --rate N             speaking rate, -10..10 (0 normal, 10 three times as fast), or the
+                           engine's own 50..400 (100 normal); --speed is the same
+      --volume N           0..100, or up to the engine's 500 (default 100)
       --sentence-pause MS  pause after each sentence, 0..65535 (default 687)
       --comma-pause MS     pause at commas, 0..65535 (default 200)
       --emphasis N         -95..95 (default 0)
@@ -278,25 +283,10 @@ fn format_code(name: &str) -> Option<i32> {
     })
 }
 
-#[cfg(windows)]
-fn play(wav: &[u8]) -> bool {
-    #[link(name = "winmm")]
-    extern "system" {
-        fn PlaySoundW(sound: *const u16, hmod: *mut std::ffi::c_void, flags: u32) -> i32;
-    }
-    // SND_SYNC | SND_NODEFAULT | SND_MEMORY
-    unsafe { PlaySoundW(wav.as_ptr() as *const u16, std::ptr::null_mut(), 0x0006) != 0 }
-}
-
-#[cfg(not(windows))]
-fn play(_wav: &[u8]) -> bool {
-    false
-}
-
 fn cli_main(args: &[String]) {
     use std::io::{IsTerminal, Read, Write};
 
-    let mut words: Vec<&str> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
     let (mut out, mut file, mut data, mut fmt_name, mut voice_name) = (None, None, None, None, None);
     let (mut want_play, mut raw, mut x64) = (false, false, false);
     let mut prm = [-1i32, -1, -1, -1, -1, 0];
@@ -318,8 +308,13 @@ fn cli_main(args: &[String]) {
         };
         if let Some(k) = slot {
             let v = value();
-            prm[k] = match v.parse::<i32>() {
-                Ok(n) if n >= 0 || k == 5 => n,
+            let n = v.parse::<f64>().ok().filter(|n| n.is_finite());
+            prm[k] = match (k, n) {
+                // -10..10 is the scale every ttsbuild engine's CLI shares (as
+                // --ttsvoice maps it); larger values are the engine's own
+                (0, Some(n)) if cli::on_scale(n) => (100.0 * cli::pitch_factor(n)).round().clamp(50.0, 200.0) as i32,
+                (1, Some(n)) if cli::on_scale(n) => (100.0 * cli::rate_factor(n)).round().clamp(50.0, 400.0) as i32,
+                (_, Some(n)) if n.fract() == 0.0 && (n >= 0.0 || k == 5) => n as i32,
                 _ => usage_exit(&format!("{} {}: not a valid number", a, v)),
             };
         } else {
@@ -337,14 +332,17 @@ fn cli_main(args: &[String]) {
                     return;
                 }
                 "--" => {
-                    words.extend(args[i + 1..].iter().map(String::as_str));
+                    words.extend(args[i + 1..].iter().cloned());
                     break;
                 }
                 _ if a.starts_with('-') && a.len() > 1 => usage_exit(&format!("unknown option {}", a)),
-                _ => words.push(a),
+                _ => words.push(a.to_string()),
             }
         }
         i += 1;
+    }
+    if out.is_none() {
+        out = cli::trailing_out(&mut words, file.is_some());
     }
 
     let fmt = match &fmt_name {
@@ -448,8 +446,8 @@ fn cli_main(args: &[String]) {
     }
     if out.is_none() || want_play {
         let wav = formats::encode_file(formats::FMT_S16PCM_WAVE, &pcm, &ends).expect("wav");
-        if !play(&wav) {
-            eprintln!("vtpaul: playback failed (use -o to write a file instead)");
+        if let Err(e) = cli::play_wav(&wav) {
+            eprintln!("vtpaul: {e}");
             exit(1);
         }
     }
