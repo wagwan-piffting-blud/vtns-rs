@@ -43,6 +43,8 @@ param(
 $ErrorActionPreference = "Stop"
 $gui = $PSScriptRoot
 $root = Split-Path $gui -Parent
+# the release version CI hands the build (ttsbuild/calver/SPEC.md)
+. (Join-Path $root "ttsbuild/calver/gui.ps1")
 $guiDist = Join-Path $gui "dist"
 if (-not $Dist) { $Dist = $guiDist }
 if (-not (Test-Path $Dist)) { New-Item -ItemType Directory -Path $Dist | Out-Null }
@@ -80,6 +82,7 @@ function Build-Linux($arch, $dockerHost) {
     if ($env:ACTIONS_RUNTIME_TOKEN -and $env:ACTIONS_RESULTS_URL) {
         $argv += @("--secret", "id=gha_token,env=ACTIONS_RUNTIME_TOKEN", "--secret", "id=gha_url,env=ACTIONS_RESULTS_URL")
     }
+    $argv += Get-DockerVersionArgs
     $argv += @("-f", (Join-Path $gui "linux/Dockerfile"),
                "--output", "type=local,dest=$tmp", $root)
     & docker @argv
@@ -113,7 +116,8 @@ function Build-Windows($x) {
         }
         & (Join-Path $root "ttsbuild/ttsvoice/sapi/build.ps1") -Out (Join-Path $gui "target/ttsvoice-sapi") `
             -Helper "vtns-gui.exe" -Arch $x.sapi -TargetDir (Join-Path $gui "target/ttsvoice-sapi-build")
-        & cargo tauri build --target $x.t --bundles nsis,msi
+        $versionArgs = Get-TauriVersionArgs
+        & cargo tauri build --target $x.t --bundles nsis,msi @versionArgs
         if ($LASTEXITCODE -ne 0) { throw "$($x.n) failed" }
     } finally {
         Pop-Location
@@ -121,6 +125,7 @@ function Build-Windows($x) {
     $conf = Get-Content (Join-Path $gui "tauri.conf.json") -Raw | ConvertFrom-Json
     $portable = Join-Path $rel "$($conf.productName)_$($conf.version)_$($x.arch)-portable.exe"
     Copy-Item (Join-Path $rel "vtns-gui.exe") $portable -Force
+    Reset-BundleType $portable
     $files = @(Get-ChildItem (Join-Path $bundle "nsis") -Filter "*.exe") +
              @(Get-ChildItem (Join-Path $bundle "msi") -Filter "*.msi") +
              @(Get-Item $portable)

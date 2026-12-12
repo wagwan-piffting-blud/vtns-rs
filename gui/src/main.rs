@@ -4,6 +4,13 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// the release version, and updates through Tauri's updater with the button
+// and dialog gui_update adds to the page
+#[path = "../../ttsbuild/calver/calver.rs"]
+mod calver;
+#[path = "../../ttsbuild/calver/gui_update.rs"]
+mod gui_update;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -216,11 +223,13 @@ fn notes(app: State<'_, Arc<App>>) -> Notes {
 }
 
 fn main() {
+    vtpaul::ttsvoice::set_version(calver::VERSION);
     if let Some(code) = vtpaul::ttsvoice::run_if_asked() {
         std::process::exit(code);
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             app.manage(Arc::new(App {
                 roots: default_roots(),
@@ -231,6 +240,7 @@ fn main() {
 
             #[allow(unused_mut)]
             let mut window = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
+                .initialization_script(gui_update::SCRIPT)
                 .title("VTNS")
                 .inner_size(780.0, 700.0)
                 .min_inner_size(580.0, 560.0);
@@ -247,7 +257,14 @@ fn main() {
             window.build()?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![voices, speak, save, notes])
+        .invoke_handler(tauri::generate_handler![
+            voices,
+            speak,
+            save,
+            notes,
+            gui_update::update_info,
+            gui_update::update_check
+        ])
         .run(tauri::generate_context!())
         .expect("error while running VTNS");
 }

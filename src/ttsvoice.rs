@@ -24,6 +24,19 @@ const USAGE: &str = "usage: vtpaul --ttsvoice voices [--voices DIR]...
        vtpaul --ttsvoice serve [--voices DIR]...
   rate and pitch -10..10 (0 normal), volume 0..100 (default 100); speak reads UTF-8 text from stdin";
 
+static VERSION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// The release the executable is (ttsbuild/calver), reported by `voices`;
+/// set at start, as a library reading it at compile time would compile again
+/// on every release.
+pub fn set_version(v: &'static str) {
+    let _ = VERSION.set(v);
+}
+
+fn version() -> &'static str {
+    VERSION.get().copied().unwrap_or("dev")
+}
+
 /// Answers `<exe> --ttsvoice ...` and returns its exit code, or `None`, having
 /// touched nothing, when the first argument is something else.
 pub fn run_if_asked() -> Option<i32> {
@@ -173,7 +186,7 @@ fn gender(v: &Voice) -> &'static str {
 
 fn voices_cmd(found: &[Voice]) -> io::Result<i32> {
     let mut s = String::from("{\n    \"protocol\": 1,\n");
-    for (k, v) in [("engine", ENGINE), ("product", PRODUCT), ("version", env!("CARGO_PKG_VERSION")), ("vendor", VENDOR)] {
+    for (k, v) in [("engine", ENGINE), ("product", PRODUCT), ("version", version()), ("vendor", VENDOR)] {
         s.push_str(&format!("    \"{k}\": {},\n", json_str(v)));
     }
     s.push_str("    \"voices\": [");

@@ -1,5 +1,9 @@
 #[path = "../../ttsbuild/ttsvoice/cli.rs"]
 mod cli;
+#[path = "../../ttsbuild/calver/calver.rs"]
+mod calver;
+#[path = "../../ttsbuild/calver/update.rs"]
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -198,7 +202,9 @@ const CLI_USAGE: &str = "usage: vtpaul [options] [text ...] [out.wav]
   Values outside a range are clamped the way the original engine clamps them.
   Developer commands: info, unit, checksum, fnv, speak, synth-wa, bench (vtpaul dev-help).
   Text that starts with one of those words needs -- in front: vtpaul -- speak up.
-  System speech front ends use vtpaul --ttsvoice voices|speak|serve (README, \"System voices\").";
+  System speech front ends use vtpaul --ttsvoice voices|speak|serve (README, \"System voices\").
+  vtpaul --version prints the release; --check-update looks for a newer one and --update
+  installs it in place of this binary.";
 
 /// The usage text plus the data folders this machine would search.
 fn cli_usage() -> String {
@@ -456,6 +462,10 @@ fn cli_main(args: &[String]) {
 const DEV_COMMANDS: [&str; 8] = ["info", "unit", "checksum", "fnv", "speak", "synth-wa", "bench", "bench-text"];
 
 fn main() {
+    if let Some(code) = update::handle("vtpaul") {
+        exit(code);
+    }
+    vtpaul::ttsvoice::set_version(calver::VERSION);
     if let Some(code) = vtpaul::ttsvoice::run_if_asked() {
         exit(code);
     }
