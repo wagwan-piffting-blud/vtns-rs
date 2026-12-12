@@ -61,10 +61,34 @@ No voices are bundled. The app looks in a folder you pick with **Voices…** (re
 
 | Platform | Installers |
 |---|---|
-| Windows 10/11 x64 | NSIS setup `.exe`, `.msi` |
+| Windows 10/11 x64 | NSIS setup `.exe`, `.msi`, standalone `_x64-portable.exe` |
+| Windows 10/11 x86 (32-bit) | NSIS setup `.exe`, `.msi`, standalone `_x86-portable.exe` |
 | macOS 11+ (universal) | `.dmg`, signed and notarized |
 | Linux x64, glibc 2.35+ (Ubuntu 22.04+, Debian 12+) | `.deb`, `.AppImage` |
 | Linux arm64 (Raspberry Pi 4/5, 64-bit OS) | `.deb`, `.AppImage` |
+
+## System voices
+
+`vtpaul` and the VTNS app both answer `--ttsvoice`, the contract in [`ttsbuild/ttsvoice/PROTOCOL.md`](ttsbuild/ttsvoice/PROTOCOL.md) through which the shared front ends make every voice found a Windows SAPI 5 voice, a macOS system voice and a speech-dispatcher voice:
+
+```sh
+./vtpaul --ttsvoice voices --voices ~/voices
+echo "Hello world." | ./vtpaul --ttsvoice speak --voice kate-2014 --wav > hello.wav
+```
+
+`voices` lists every install found in the `--voices` folders and then in the places above, each searched two folders down, as the GUI searches them. Ids are the voice and its engine build (`paul-2014`, `julie-2009`, `paul-2004`); a second install of the same voice and build has a hash of its folder added (`james-2014-1e495cee`), so an id stays with its folder. `--voice` takes these ids too. Every voice is 16 kHz. Rate −10..10 becomes the engine's speed 100 × 3^(rate/10) (clamped to 50..400), pitch −10..10 becomes 100 × 2^(pitch/20); volume 0..100 scales the samples. Text is converted from UTF-8 to Windows-1252, and VTML tags in it are honored.
+
+What each package registers, from the voices the app finds when it is installed:
+
+- **Windows setup `.exe` and `.msi`** register every voice as a SAPI 5 voice (`<install dir>\sapi\`), for 64- and 32-bit programs from the x64 installers, for 32-bit programs from the x86 ones; uninstalling removes them. The voices are the ones in `%ProgramFiles(x86)%\NWSPaulNumber2`, `%ProgramFiles%\NWSPaulNumber2` or the app's own folder. After adding voices, run the installer again, or as admin `regsvr32 "C:\Program Files\VTNS\sapi\ttsvoice-sapi-x64.dll"` (and `…-x86.dll`). The portable `.exe` registers nothing.
+- **Linux `.deb`** adds a speech-dispatcher module, `vtpaul-generic`, for every user (`/etc/speech-dispatcher/modules/vtpaul-generic.conf`), and removes it with the package: `spd-say -o vtpaul-generic -y kate-2014 "Hello."`. It needs `python3`. After adding voices, `sudo python3 /usr/lib/VTNS/ttsvoice-speechd.py install --system /usr/bin/vtns-gui`. For the `.AppImage` or the CLI, register per user with [`ttsbuild/ttsvoice/speechd/ttsvoice-speechd.py`](ttsbuild/ttsvoice/speechd/README.md):
+
+  ```sh
+  python3 ttsvoice-speechd.py install --user ~/Applications/VTNS_1.0.0_amd64.AppImage
+  python3 ttsvoice-speechd.py install --user ~/bin/vtpaul-linux-amd64
+  ```
+
+- **macOS app** carries a speech extension that makes every voice a system voice (System Settings, Accessibility, Spoken Content) once the app has been opened. It runs in a sandbox, so it reads voices only from `~/Library/Application Support/vtpaul` and `/Library/Application Support/vtpaul`. macOS loads it only from a notarized app, which the release `.dmg` is; a local or pull-request build (`NO_SIGN=1`, ad-hoc signed) has the extension but shows no voices.
 
 ## Builds
 

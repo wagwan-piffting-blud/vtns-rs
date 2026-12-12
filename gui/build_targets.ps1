@@ -14,14 +14,17 @@
 # own webview (WebView2, webkitgtk, WKWebView). So each target builds where
 # that webview lives:
 #
-#   windows-amd64    a Windows host, cargo tauri build     NSIS setup .exe + .msi
+#   windows-amd64    a Windows host, cargo tauri build     NSIS setup .exe + .msi + portable .exe
+#   windows-x86      a Windows host, cargo tauri build     NSIS setup .exe + .msi + portable .exe
 #   linux-amd64      this host's Docker, linux/Dockerfile  .deb + .AppImage
 #   linux-arm64      the Pi 5's Docker over ssh://         .deb + .AppImage
 #   macos-universal  the Mac over ssh, build_macos.sh      signed, notarized .dmg
 #
-# windows-amd64 is skipped anywhere but Windows (WiX, for the .msi, runs only
-# there); CI builds it on a Windows runner (ttsbuild's engine.yml), as it
-# builds each of the others on a runner of its own.
+# The Windows targets are skipped anywhere but Windows (WiX, for the .msi,
+# runs only there); CI builds them on a Windows runner (ttsbuild's
+# engine.yml), as it builds each of the others on a runner of its own. The
+# portable .exe is the app alone, VTNS_<version>_<arch>-portable.exe; it
+# needs the WebView2 runtime that Windows 10/11 ship with.
 #
 # The Linux builds send only vtpaul-rs as context and bring the bundles back
 # with --output, so nothing has to be synced to the Pi. The Mac sees this
@@ -47,7 +50,8 @@ $distFull = (Resolve-Path $Dist).Path
 $onArm64 = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq "Arm64"
 
 $targets = @(
-    @{ n = "windows-amd64";   note = "Windows 10/11 x64 (WebView2)" },
+    @{ n = "windows-amd64";   note = "Windows 10/11 x64 (WebView2)"; t = "x86_64-pc-windows-msvc"; arch = "x64"; sapi = "x64,x86" },
+    @{ n = "windows-x86";     note = "Windows 10/11 32-bit (WebView2)"; t = "i686-pc-windows-msvc"; arch = "x86"; sapi = "x86" },
     @{ n = "linux-amd64";     note = "64-bit Linux PC, glibc 2.35+" },
     @{ n = "linux-arm64";     note = "Raspberry Pi 4/5, 64-bit OS, glibc 2.35+" },
     @{ n = "macos-universal"; note = "Apple silicon + Intel, macOS 11+" }
@@ -77,7 +81,46 @@ function Build-Linux($arch, $dockerHost) {
     & docker @argv
     if ($LASTEXITCODE -ne 0) { throw "docker build for linux/$arch failed" }
     Collect (Get-ChildItem $tmp -File)
-    Remove-Item $tmp -Recurse -Force
+    # with -NoDist the bundles stay where they were built, the paths listed
+    if (-not $NoDist) { Remove-Item $tmp -Recurse -Force }
+}
+
+# --target puts everything under target/<triple>/release, the installers in
+# its bundle/ and the bare app beside them, copied out as the portable exe.
+# The SAPI 5 engine DLLs (ttsbuild/ttsvoice/sapi) go first into
+# target/ttsvoice-sapi, which tauri.windows.conf.json ships as sapi\ and
+# registers from the installers: an x64 install serves 64- and 32-bit
+# programs, an x86 one 32-bit programs.
+function Build-Windows($x) {
+    if (-not $IsWindows) {
+        if ($Only) { throw "$($x.n) builds only on Windows; CI's Windows runner builds it" }
+        Write-Host "  skipped: builds only on Windows; CI's Windows runner builds it" -ForegroundColor Yellow
+        return
+    }
+    $rel = Join-Path $gui "target/$($x.t)/release"
+    $bundle = Join-Path $rel "bundle"
+    # stale installers of an older version must not be collected
+    if (Test-Path $bundle) { Remove-Item $bundle -Recurse -Force }
+    Push-Location $gui
+    try {
+        if ((& rustup target list --installed) -notcontains $x.t) {
+            & rustup target add $x.t
+            if ($LASTEXITCODE -ne 0) { throw "rustup target add $($x.t) failed" }
+        }
+        & (Join-Path $root "ttsbuild/ttsvoice/sapi/build.ps1") -Out (Join-Path $gui "target/ttsvoice-sapi") `
+            -Helper "vtns-gui.exe" -Arch $x.sapi -TargetDir (Join-Path $gui "target/ttsvoice-sapi-build")
+        & cargo tauri build --target $x.t --bundles nsis,msi
+        if ($LASTEXITCODE -ne 0) { throw "$($x.n) failed" }
+    } finally {
+        Pop-Location
+    }
+    $conf = Get-Content (Join-Path $gui "tauri.conf.json") -Raw | ConvertFrom-Json
+    $portable = Join-Path $rel "$($conf.productName)_$($conf.version)_$($x.arch)-portable.exe"
+    Copy-Item (Join-Path $rel "vtns-gui.exe") $portable -Force
+    $files = @(Get-ChildItem (Join-Path $bundle "nsis") -Filter "*.exe") +
+             @(Get-ChildItem (Join-Path $bundle "msi") -Filter "*.msi") +
+             @(Get-Item $portable)
+    Collect $files
 }
 
 $built = @()
@@ -89,25 +132,8 @@ foreach ($x in $targets) {
     Write-Host "($($x.note))" -ForegroundColor DarkGray
 
     switch ($x.n) {
-        "windows-amd64" {
-            if (-not $IsWindows) {
-                if ($Only) { throw "windows-amd64 builds only on Windows; CI's Windows runner builds it" }
-                Write-Host "  skipped: builds only on Windows; CI's Windows runner builds it" -ForegroundColor Yellow
-                continue
-            }
-            $bundle = Join-Path $gui "target/release/bundle"
-            # stale installers of an older version must not be collected
-            if (Test-Path $bundle) { Remove-Item $bundle -Recurse -Force }
-            Push-Location $gui
-            try {
-                & cargo tauri build --bundles nsis,msi
-                if ($LASTEXITCODE -ne 0) { throw "windows-amd64 failed" }
-            } finally {
-                Pop-Location
-            }
-            $files = @(Get-ChildItem (Join-Path $bundle "nsis") -Filter "*.exe") +
-                     @(Get-ChildItem (Join-Path $bundle "msi") -Filter "*.msi")
-            Collect $files
+        { $_ -in "windows-amd64", "windows-x86" } {
+            Build-Windows $x
         }
         "linux-amd64" {
             Build-Linux "amd64" ""

@@ -25,8 +25,10 @@ pub mod text04;
 pub mod text_spa;
 pub mod tree2;
 pub mod tree3;
+pub mod ttsvoice;
 pub mod unitsel;
 pub mod unitsel04;
+pub mod voices;
 pub mod wave;
 pub mod wave04;
 

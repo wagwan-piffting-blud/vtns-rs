@@ -6,6 +6,7 @@ use vtpaul::bank::Bank;
 use vtpaul::engine::{self, Engine};
 use vtpaul::engine_spa::EngineSpa;
 use vtpaul::json::Json;
+use vtpaul::voices::Voice;
 use vtpaul::wave::formats;
 use vtpaul::{phones, SAMPLE_RATE};
 
@@ -182,15 +183,17 @@ const CLI_USAGE: &str = "usage: vtpaul [options] [text ...]
       --comma-pause MS     pause at commas, 0..65535 (default 200)
       --emphasis N         -95..95 (default 0)
       --format F           wav (default), wav8, alaw-wav, mulaw-wav, au, pcm, alaw, mulaw, adpcm
-      --voice V            paul (default), kate, julie, james or violeta (Spanish)
-      --x64                sound like the 64-bit voice DLLs (vt_pau/vt_kat/vt_jul/vt_jam.dll)
+      --voice V            paul (default), kate, julie, james or violeta (Spanish), or an id
+                           from vtpaul --ttsvoice voices (paul-2009, ...) for one install
+      --x64               sound like the 64-bit voice DLLs (vt_pau/vt_kat/vt_jul/vt_jam.dll)
                            instead of the 32-bit vt_eng.dll; they differ on rare inputs
       --data DIR           voice data root, the folder holding data-<voice> and data-common
       --raw                pass the text bytes through as-is (default: UTF-8 is converted to Windows-1252)
 
   Values outside a range are clamped the way the original engine clamps them.
   Developer commands: info, unit, checksum, fnv, speak, synth-wa, bench (vtpaul dev-help).
-  Text that starts with one of those words needs -- in front: vtpaul -- speak up.";
+  Text that starts with one of those words needs -- in front: vtpaul -- speak up.
+  System speech front ends use vtpaul --ttsvoice voices|speak|serve (README, \"System voices\").";
 
 /// The usage text plus the data folders this machine would search.
 fn cli_usage() -> String {
@@ -201,6 +204,7 @@ fn cli_usage() -> String {
     for r in vtpaul::install::default_roots() {
         s.push_str(&format!("\n    {}", r.display()));
     }
+    s.push_str("\n  else the first install up to two folders below one of them.");
     s
 }
 
@@ -246,6 +250,17 @@ fn find_data_root(flag: Option<String>, voice: &str) -> Result<PathBuf, Vec<Path
         Some(p) => Ok(p.clone()),
         None => Err(tried),
     }
+}
+
+/// The install and data-directory name of the first voice `pick` accepts,
+/// as the GUI lists them: under `--data` if given, else under the default
+/// folders and installs up to two folders below them.
+fn discovered(data: &Option<String>, pick: impl Fn(&Voice) -> bool) -> Option<(PathBuf, String)> {
+    let roots = match data {
+        Some(d) => vec![PathBuf::from(d)],
+        None => vtpaul::voices::default_roots(),
+    };
+    vtpaul::voices::find(&roots).into_iter().find(|v| pick(v)).map(|v| (v.root, v.dir))
 }
 
 fn format_code(name: &str) -> Option<i32> {
@@ -362,20 +377,32 @@ fn cli_main(args: &[String]) {
     };
     let text = if raw { bytes } else { vtpaul::cp1252::from_utf8(&bytes) };
 
-    let voice = match &voice_name {
-        Some(n) => voice_dir(n).unwrap_or_else(|| usage_exit(&format!("unknown voice {}", n))),
-        None => "paul",
+    let name = voice_name.as_deref().unwrap_or("paul");
+    let (root, voice) = match voice_dir(name) {
+        Some(dir) => match find_data_root(data.clone(), dir) {
+            Ok(r) => (r, dir.to_string()),
+            Err(tried) => {
+                let key = match dir {
+                    "juli" => "julie",
+                    "jame" => "james",
+                    d => d,
+                };
+                discovered(&data, |v| v.key == key).unwrap_or_else(|| {
+                    eprintln!("vtpaul: no voice data for {} found; looked in:", dir);
+                    for p in &tried {
+                        eprintln!("  {}", p.display());
+                    }
+                    eprintln!("pass --data <folder holding data-{} and data-common>, or set VTPAUL_DATA", dir);
+                    exit(1)
+                })
+            }
+        },
+        None => discovered(&data, |v| v.id == name).unwrap_or_else(|| {
+            usage_exit(&format!("unknown voice {} (vtpaul --ttsvoice voices lists the ids found)", name))
+        }),
     };
-    let root = find_data_root(data, voice).unwrap_or_else(|tried| {
-        eprintln!("vtpaul: no voice data for {} found; looked in:", voice);
-        for p in &tried {
-            eprintln!("  {}", p.display());
-        }
-        eprintln!("pass --data <folder holding data-{} and data-common>, or set VTPAUL_DATA", voice);
-        exit(1)
-    });
     // The 2009 Julie install spells its directory data-julie.
-    let voice = if voice == "juli" && !is_data_root(&root, voice) && is_data_root(&root, "julie") { "julie" } else { voice };
+    let voice = if voice == "juli" && !is_data_root(&root, &voice) && is_data_root(&root, "julie") { "julie" } else { voice.as_str() };
     if !is_data_root(&root, voice) {
         let m16 = Path::new(&format!("data-{}", voice)).join("M16");
         eprintln!("vtpaul: no voice data in {} (expected {} and data-common there; see --data)", root.display(), m16.display());
@@ -431,6 +458,9 @@ fn cli_main(args: &[String]) {
 const DEV_COMMANDS: [&str; 8] = ["info", "unit", "checksum", "fnv", "speak", "synth-wa", "bench", "bench-text"];
 
 fn main() {
+    if let Some(code) = vtpaul::ttsvoice::run_if_asked() {
+        exit(code);
+    }
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("dev-help") => {

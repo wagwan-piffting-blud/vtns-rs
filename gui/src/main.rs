@@ -14,6 +14,8 @@ use tauri::{Manager, State};
 use vtpaul::engine::Engine;
 use vtpaul::engine_spa::EngineSpa;
 use vtpaul::era::Era;
+use vtpaul::lang::Lang;
+use vtpaul::voices::{self, Voice};
 use vtpaul::wave::formats;
 use vtpaul::{cp1252, SAMPLE_RATE};
 
@@ -26,11 +28,11 @@ struct VoiceInfo {
     lang: &'static str,
 }
 
-struct Found {
-    info: VoiceInfo,
-    root: PathBuf,
-    /// The `data-<dir>` folder name the engine opens.
-    dir: String,
+impl From<&Voice> for VoiceInfo {
+    fn from(v: &Voice) -> Self {
+        let lang = if v.lang == Lang::Spa { "spa" } else { "eng" };
+        VoiceInfo { id: v.id.clone(), label: v.label.clone(), era: v.era, lang }
+    }
 }
 
 enum Synth {
@@ -41,7 +43,7 @@ enum Synth {
 struct App {
     /// Where the search may look besides a folder the user picked.
     roots: Vec<PathBuf>,
-    voices: Mutex<Vec<Found>>,
+    voices: Mutex<Vec<Voice>>,
     /// Only the voice in use stays loaded.
     loaded: Mutex<Option<(String, Synth)>>,
     last: Mutex<Notes>,
@@ -74,100 +76,15 @@ struct VoiceList {
     root: Option<String>,
 }
 
-/// Where voices are looked for when the user has not picked a folder:
-/// $VTPAUL_DATA, the folder holding the program, this platform's default
-/// folders (`vtpaul::install`), then (in a debug build) the voices next to
-/// the repo.
+/// Where voices are looked for when the user has not picked a folder: the
+/// library's places (`vtpaul::voices::default_roots`), then (in a debug
+/// build) the voices next to the repo.
 fn default_roots() -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(r) = std::env::var("VTPAUL_DATA") {
-        if !r.is_empty() {
-            roots.push(r.into());
-        }
-    }
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
-        roots.push(dir);
-    }
-    roots.extend(vtpaul::install::default_roots());
+    let mut roots = voices::default_roots();
     if cfg!(debug_assertions) {
         roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../all_voices"));
     }
     roots
-}
-
-/// The index version the bank's first pool carries ("ver.2013", ...).
-fn bank_version(m16: &Path) -> Option<String> {
-    let list = std::fs::read_to_string(m16.join("dblist.idx")).ok()?;
-    let first = list.split_whitespace().nth(1)?;
-    let mut head = [0u8; 9];
-    let mut f = std::fs::File::open(m16.join("mc_idx_tbl").join(first)).ok()?;
-    io::Read::read_exact(&mut f, &mut head).ok()?;
-    Some(String::from_utf8_lossy(&head[1..]).into_owned())
-}
-
-fn voice_of(root: &Path, dir: &str) -> Option<Found> {
-    let (name, lang, rank) = match dir.to_ascii_lowercase().as_str() {
-        "paul" => ("Paul", "eng", 0),
-        "kate" => ("Kate", "eng", 1),
-        "juli" | "julie" => ("Julie", "eng", 2),
-        "jame" => ("James", "eng", 3),
-        "violeta" => ("Violeta", "spa", 4),
-        _ => return None,
-    };
-    let m16 = root.join(format!("data-{dir}")).join("M16");
-    let ver = bank_version(&m16)?;
-    let era = match ver.as_str() {
-        "ver.2013" => "2014",
-        "ver.2004" if lang == "eng" => "2004",
-        _ => "2009",
-    };
-    let label = if era == "2014" { name.to_string() } else { format!("{name} ({era})") };
-    let id = format!("{rank}|{era}|{}", m16.display());
-    Some(Found { info: VoiceInfo { id, label, era, lang }, root: root.to_path_buf(), dir: dir.to_string() })
-}
-
-fn subdirs(p: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(p) else { return Vec::new() };
-    let mut v: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect();
-    v.sort();
-    v
-}
-
-/// Every voice under `root`: in it and in installs up to two folders down.
-/// An install holds data-common and a data-<voice> per voice.
-fn scan(root: &Path) -> Vec<Found> {
-    let mut installs = Vec::new();
-    let mut walk = vec![(root.to_path_buf(), 0)];
-    while let Some((p, depth)) = walk.pop() {
-        if p.join("data-common").is_dir() {
-            installs.push(p.clone());
-        }
-        if depth < 2 {
-            walk.extend(subdirs(&p).into_iter().map(|c| (c, depth + 1)));
-        }
-    }
-    let mut found: Vec<Found> = Vec::new();
-    for inst in installs {
-        for d in subdirs(&inst) {
-            let Some(dir) = d.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("data-")) else { continue };
-            if let Some(v) = voice_of(&inst, dir) {
-                found.push(v);
-            }
-        }
-    }
-    // the same voice and build from two installs: tell them apart by folder
-    for i in 0..found.len() {
-        let twin = found.iter().enumerate().any(|(j, f)| j != i && f.info.label == found[i].info.label);
-        if twin {
-            let folder = found[i].root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            found[i].info.label = format!("{} — {folder}", found[i].info.label);
-        }
-    }
-    found.sort_by(|a, b| {
-        let key = |f: &Found| (f.info.id.split('|').next().unwrap_or("").to_string(), std::cmp::Reverse(f.info.era));
-        key(a).cmp(&key(b)).then(a.info.label.cmp(&b.info.label))
-    });
-    found
 }
 
 fn format_code(name: &str) -> Option<i32> {
@@ -211,17 +128,17 @@ impl App {
     /// Renders `r` with its voice, loading that voice first if another one
     /// is loaded.
     fn render(&self, r: &Request) -> Result<(Vec<i16>, Vec<usize>), String> {
-        let (root, dir, era) = {
+        let (root, dir, era, lang) = {
             let voices = self.voices.lock().unwrap();
-            let f = voices.iter().find(|f| f.info.id == r.voice).ok_or_else(|| "pick a voice first".to_string())?;
-            (f.root.clone(), f.dir.clone(), f.info.era)
+            let f = voices.iter().find(|f| f.id == r.voice).ok_or_else(|| "pick a voice first".to_string())?;
+            (f.root.clone(), f.dir.clone(), f.era, f.lang)
         };
         let mut loaded = self.loaded.lock().unwrap();
         if loaded.as_ref().is_none_or(|(id, _)| *id != r.voice) {
             // drop the old one before reading the new
             *loaded = None;
             let open_err = |e: io::Error| format!("cannot open {} in {}: {e}", dir, root.display());
-            let s = if dir == "violeta" {
+            let s = if lang == Lang::Spa {
                 Synth::Spa(EngineSpa::open(&root).map_err(open_err)?)
             } else {
                 Synth::Eng(Engine::open_voice(&root, &dir).map_err(open_err)?)
@@ -256,10 +173,10 @@ impl App {
 fn voices(app: State<'_, Arc<App>>, root: Option<String>) -> VoiceList {
     let picked = root.map(PathBuf::from);
     let (found, from) = picked.iter().chain(app.roots.iter())
-        .map(|r| (scan(r), r))
+        .map(|r| (voices::scan(r), r))
         .find(|(v, _)| !v.is_empty())
         .map_or((Vec::new(), None), |(v, r)| (v, Some(r.display().to_string())));
-    let list = found.iter().map(|f| f.info.clone()).collect();
+    let list = found.iter().map(VoiceInfo::from).collect();
     *app.voices.lock().unwrap() = found;
     VoiceList { voices: list, root: from }
 }
@@ -299,6 +216,9 @@ fn notes(app: State<'_, Arc<App>>) -> Notes {
 }
 
 fn main() {
+    if let Some(code) = vtpaul::ttsvoice::run_if_asked() {
+        std::process::exit(code);
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
