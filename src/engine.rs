@@ -616,13 +616,16 @@ impl Engine {
                 &self.sd,
                 std::mem::take(&mut sc.sel_state),
             );
+            sel.reset();
+            sc.win.reset();
+            // One `Ws` lasts for all sentences of a request.
+            if sc.ws_dirty {
+                sc.ws.b.fill(0);
+            }
+            sc.ws_dirty = true;
             let mut sents = Vec::new();
             for f in front04(&p.fe, text, &ch) {
                 let mut wa = f.wa;
-                if sc.ws_dirty {
-                    sc.ws.b.fill(0);
-                }
-                sc.ws_dirty = true;
                 crate::ling04::merge::analyze(&mut wa, &mut sc.ws, &p.fe.lex, 0);
                 if sc.ss_dirty {
                     sc.ss.b.fill(0);
@@ -857,6 +860,7 @@ impl Engine {
             );
             sel.x64 = self.x64;
             sel.reset();
+            sc.win.reset();
             sc.trace.clear();
             let mut out = Vec::new();
             let mut cont = true;

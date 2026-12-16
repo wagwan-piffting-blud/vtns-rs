@@ -565,11 +565,21 @@ impl<'a> Selector<'a> {
         }
     }
 
-    /// Start of a new request (`FUN_10025fc0` resets the pointer array).
+    /// Start of a new request (`FUN_10025fc0` allocates the pool and resets the pointer array). Stale pool
+    /// records and `lbuf` entries are read within a request, so none may survive into the next one.
     pub fn reset(&mut self) {
+        self.pool.fill(Cand::default());
         for (i, p) in self.ptrs.iter_mut().enumerate() {
             *p = i;
         }
+        self.targets.clear();
+        self.slots.clear();
+        self.list_a.clear();
+        self.list_b.clear();
+        self.word_first_target.clear();
+        self.word_ntargets.clear();
+        self.scratch.fill(0.0);
+        self.lbuf.fill(0);
         self.lcount = 0;
     }
 

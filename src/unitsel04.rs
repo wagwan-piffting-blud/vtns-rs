@@ -671,6 +671,22 @@ impl<'a> Selector04<'a> {
         }
     }
 
+    /// Start of a new request: the state a new selector has, keeping the allocations.
+    pub fn reset(&mut self) {
+        self.tg.clear();
+        self.slots.clear();
+        self.list.clear();
+        self.pool.fill(Rec::default());
+        self.n_targets = 0;
+        self.acc.clear();
+        self.back.clear();
+        self.expanded.clear();
+        self.n_expanded.clear();
+        self.cands.clear();
+        self.feats.clear();
+        self.classes_dbg.clear();
+    }
+
     pub fn into_state(self) -> SelectorState04 {
         SelectorState04 {
             tg: self.tg,

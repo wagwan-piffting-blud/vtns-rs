@@ -202,6 +202,12 @@ impl Default for DecodeWindow {
 const DECODE_WINDOW: usize = 0x4e20 / 2;
 
 impl DecodeWindow {
+    /// Start of a new request: an all-zero window, keeping the allocations.
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.buf.resize(DECODE_WINDOW, 0);
+    }
+
     /// Decode, cut the record's span, apply volume into `self.out` and return it as a slice.
     pub fn decode_slice(&mut self, bank: &Bank, uid: u32, rec: &Record) -> io::Result<&[i16]> {
         bank.decode_into(uid, &rec.db, &mut self.coded, &mut self.full)?;
