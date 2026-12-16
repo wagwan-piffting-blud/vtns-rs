@@ -10,11 +10,13 @@ Supported voices:
 |---|---|---|
 | Paul, Kate, Julie, James | English (US) | VoiceText 3.11 (2014), 32-bit `vt_eng.dll` and the 64-bit voice DLLs |
 | Violeta | Spanish | 2013 build |
-| Paul, Julie (older installs) | English (US) | 2009 builds |
+| Paul, Julie (older installs) | English (US) | 2009 builds (the March 2009 Julie runs on the 2009 Paul build; see below) |
 | Paul (oldest install) | English (US) | 2004 build |
 | Violeta (older install) | Spanish | 2009 build |
 
 The engine build is picked from the voice data, so an older install works with the same command line.
+
+The March 2009 Julie, a larger voice bank whose install has no `tppdict_eng` dictionary, loads and speaks, but there is no original engine DLL to compare it with, so its output is not verified as bit-identical ([details](reveng/OLD_PAUL.md#the-march-2009-julie-bank)).
 
 No voice data or engine code is included. You need your own VoiceText voice install.
 
@@ -117,6 +119,15 @@ cargo build --release
 ```
 
 `build_targets.ps1` builds every target from Windows into `dist/`: Windows and Linux locally (static CRT, static musl via `rust-lld`, no cross toolchain), macOS by running `build_macos.sh` over ssh on the Mac. Both scripts hold only what is vtpaul's own; the steps every engine shares come from `../../ttsbuild/`, which has to sit two levels above this checkout. `-NoMac` skips macOS, `-Only <target>` builds one. `-Check` renders every voice, every engine generation (2014, 2009, 2004), `--x64`, prosody and the encoders through every binary (Linux under WSL and `qemu-user`, both macOS slices on the Mac) and demands each output's SHA256 equal `windows-amd64`'s; it reads the voices from `../all_voices`. `-NoBuild -Check` checks what is already in `dist/`.
+
+Android has no release binary and is not a `build_targets.ps1` target, but the library and the command line build for it with the Android NDK and [`cargo-ndk`](https://github.com/bbqsrc/cargo-ndk). Run this inside the checkout, so that the targets are added to the toolchain `rust-toolchain.toml` pins:
+
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi
+cargo ndk -t arm64-v8a -t armeabi-v7a build --release
+```
+
+On a device, pass `--data` (or set `VTPAUL_DATA`) and `-o`: the default folders are the Linux ones, and none of the Linux players is part of Android.
 
 `gui/build_targets.ps1` builds every GUI installer into `gui/dist/`: Windows locally, Linux in Docker (x64 on Docker Desktop, arm64 on a Pi over ssh), macOS by running `gui/build_macos.sh` on the Mac over ssh. `-Only <target>` builds one. The GUI cannot be cross-built: each platform links its own webview. For a development build, `cd gui && cargo build`; a debug build also looks for voices in `../all_voices`.
 

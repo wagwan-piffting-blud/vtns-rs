@@ -388,7 +388,8 @@ not the word; `P.O` + `Box` with optional `.`. All but the phrase match emit "P.
 guard that looks like `ws` is the token's `udict` flag (+0x1a).
 
 **City** (`FUN_10033b60`): the gate is a TPP dictionary lookup (`tppdict_eng`, field `'A'+n-1`; slot expansions
-joined with `-`), which is why "HAZARD", "MAX", "Mobile" read as addresses. Exclusions: following street word,
+joined with `-`), which is why "HAZARD", "MAX", "Mobile" read as addresses. It never matches for the March 2009
+Julie bank, which has no TPP dictionary ([OLD_PAUL.md](OLD_PAUL.md#the-march-2009-julie-bank)). Exclusions: following street word,
 "EADS", Roman numeral, George/King/Martin/Luther + capitalized name, "George W". Every slot it emits gets
 `+0x1e = 0x1f`; the last city record gets `+0x2c = 9` when the trailing state/zip recursion succeeds.
 
