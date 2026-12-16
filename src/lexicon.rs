@@ -474,6 +474,7 @@ impl<'a> Tokens<'a> {
 
 /// `exceptdict` (`fe_LoadExceptDict` 0x10003660): multi-part words keyed by
 /// the encoded spelling of the parts joined with '-', grouped by part count.
+#[derive(Default)]
 pub struct ExceptDict {
     pub lo: i32,
     pub hi: i32,
@@ -538,6 +539,7 @@ fn cstr_of(b: &[u8]) -> Vec<u8> {
 }
 
 /// All dictionaries the linguistic front end reads.
+#[derive(Default)]
 pub struct Lexicon {
     pub emb: HashDict,
     pub tpp: HashDict,
@@ -598,9 +600,14 @@ impl Lexicon {
             }
             atmt
         };
+        let tpp = match HashDict::open(dict_eng, "eng_tpp", "tppdict_eng") {
+            Ok(h) => h,
+            Err(e) if era == Era::Paul09 && e.kind() == std::io::ErrorKind::NotFound => HashDict::default(),
+            Err(e) => return Err(e),
+        };
         Ok(Lexicon {
             emb: HashDict::open(dict_eng, "emb", "engttsdict_emb")?,
-            tpp: HashDict::open(dict_eng, "eng_tpp", "tppdict_eng")?,
+            tpp,
             chc: Txt2::open(&dict_eng.join("chc_sort.txt2"), true, true)?,
             wab: Txt2::open(&dict_eng.join("wab.txt2"), false, true)?,
             atmt,
