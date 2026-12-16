@@ -4,6 +4,8 @@
 
 A native Rust reimplementation of the VoiceText (NeoSpeech) text-to-speech engine. It turns text into speech with the original voice banks, and its output is bit-identical to what the original engine DLLs produce from the same text.
 
+The [animeshahilya fork](#changes-from-the-animeshahilya-fork) adds the March 2009 Julie voice, Android build steps, and faster loading and speech with less memory.
+
 Supported voices:
 
 | Voice | Language | Engine builds reproduced |
