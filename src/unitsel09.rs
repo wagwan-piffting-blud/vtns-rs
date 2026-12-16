@@ -52,49 +52,64 @@ impl<'a> Selector<'a> {
     }
 
     /// Ranks `src` classes by distance to `key` (`FUN_10018fb0` / `FUN_10019180` share this body) and
-    /// returns the closest `maxc`.
-    fn rank_classes09(&mut self, src: &[i32], maxc: usize, key: &[u8; 5], half: u8) -> Vec<i32> {
+    /// writes the closest `maxc` into `self.tmp_a`.
+    fn rank_classes09_into(&mut self, use_lbuf: usize, rng: Option<(usize, usize, usize)>, maxc: usize, key: &[u8; 5], half: u8) {
         let t = self.t09();
         let k = class_key09(&t, key);
         let mut n = 0usize;
-        for &c in src {
-            if n > 9999 {
-                break;
+        if let Some((m, first, cnt)) = rng {
+            for &c in &self.cls.half_order[m][first..first + cnt] {
+                if n > 9999 {
+                    break;
+                }
+                let d = self.key_dist09(&k, &self.cls.key7[c as usize], half);
+                let cm = self.cm(n);
+                cm.id = c as i32;
+                cm.score = d as f32;
+                n += 1;
             }
-            let d = self.key_dist09(&k, &self.cls.key7[c as usize], half);
-            let cm = self.cm(n);
-            cm.id = c;
-            cm.score = d as f32;
-            n += 1;
+        } else {
+            for i in 0..use_lbuf {
+                if n > 9999 {
+                    break;
+                }
+                let c = self.lbuf[i];
+                let d = self.key_dist09(&k, &self.cls.key7[c as usize], half);
+                let cm = self.cm(n);
+                cm.id = c;
+                cm.score = d as f32;
+                n += 1;
+            }
         }
         self.sort_by_score(0, n);
         let n2 = n.min(maxc);
-        (0..n2).map(|i| self.c(i).id).collect()
-    }
-
-    /// `FUN_10019180`: closest `maxc` classes of a half-key range.
-    fn limit_half09(&mut self, maxc: usize, key: &[u8; 5], half: u8, range: &[i32]) -> Vec<i32> {
-        if range.len() <= maxc {
-            return range.to_vec();
+        self.tmp_a.clear();
+        self.tmp_a.reserve(n2);
+        for i in 0..n2 {
+            self.tmp_a.push(self.c(i).id);
         }
-        self.rank_classes09(range, maxc, key, half)
     }
 
-    /// `FUN_10018fb0`: closest 30 classes of the list buffer.
-    fn limit_whole09(&mut self, key: &[u8; 5]) -> Vec<i32> {
-        let src: Vec<i32> = self.lbuf[..self.lcount as usize].to_vec();
-        if src.len() <= BEAM {
-            return src;
+    /// `FUN_10019180`: closest `maxc` classes of a half-key range, stored in `self.tmp_a`.
+    fn limit_half09_into(&mut self, maxc: usize, key: &[u8; 5], half: u8, m: usize, first: usize, cnt: usize) {
+        if cnt <= maxc {
+            self.tmp_a.clear();
+            self.tmp_a.extend(self.cls.half_order[m][first..first + cnt].iter().map(|&c| c as i32));
+            return;
         }
-        self.rank_classes09(&src, BEAM, key, 0)
+        self.rank_classes09_into(0, Some((m, first, cnt)), maxc, key, half);
     }
 
-    fn half_range09(&self, key: &[u8; 5], half: u8, plen: i32) -> Vec<i32> {
+    fn half_range09_span(&self, key: &[u8; 5], half: u8, plen: i32) -> (usize, usize, usize) {
         let t = self.t09();
         let hk = half_key09(&t, &class_key09(&t, key), half);
         let (first, cnt) = self.cls.find_half_range(&hk, plen.max(0) as usize);
         let m = (hk[0] != 0) as usize;
-        self.cls.half_order[m][first..first + cnt].iter().map(|&c| c as i32).collect()
+        (m, first, cnt)
+    }
+
+    fn sum_lbuf_units(&self, start: usize, len: usize) -> i32 {
+        self.lbuf[start..start + len].iter().map(|&c| self.cls.count[c as usize] as i32).sum()
     }
 
     /// `FUN_100190b0`: whole-phone class match, appended to the list buffer (cap 300). Returns the
@@ -126,8 +141,7 @@ impl<'a> Selector<'a> {
                         pos += 1;
                         reset = base;
                     }
-                    let got: Vec<i32> = self.lbuf[reset..reset + sv.max(0) as usize].to_vec();
-                    if self.sum_units(&got) > 29 {
+                    if self.sum_lbuf_units(reset, sv.max(0) as usize) > 29 {
                         break;
                     }
                 }
@@ -161,66 +175,60 @@ impl<'a> Selector<'a> {
             return self.lookup_half_v09(key, half, mode);
         }
         let mut plen: i32 = 9;
-        let mut range = self.half_range09(key, half, plen);
-        let got;
+        let (mut m, mut first, mut cnt) = self.half_range09_span(key, half, plen);
         if mode != 0 {
-            while range.is_empty() {
+            while cnt == 0 {
                 plen -= 1;
-                range = self.half_range09(key, half, plen);
+                (m, first, cnt) = self.half_range09_span(key, half, plen);
             }
-            let mut g = self.limit_half09(10, key, half, &range);
-            let mut units = self.sum_units(&g);
+            self.limit_half09_into(10, key, half, m, first, cnt);
+            let mut units = self.sum_units(&self.tmp_a);
             while units < 10 && plen > 3 {
                 plen -= 1;
-                range = self.half_range09(key, half, plen);
-                g = self.limit_half09(10, key, half, &range);
-                units = self.sum_units(&g);
+                (m, first, cnt) = self.half_range09_span(key, half, plen);
+                self.limit_half09_into(10, key, half, m, first, cnt);
+                units = self.sum_units(&self.tmp_a);
             }
-            got = g;
         } else {
-            if range.is_empty() {
+            if cnt == 0 {
                 return 0;
             }
-            got = self.limit_half09(10, key, half, &range);
+            self.limit_half09_into(10, key, half, m, first, cnt);
         }
         let base = self.lcount as usize;
-        for (i, &c) in got.iter().enumerate() {
-            self.lbuf[base + i] = c;
-        }
-        got.len() as i16
+        let len = self.tmp_a.len();
+        self.lbuf[base..base + len].copy_from_slice(&self.tmp_a);
+        len as i16
     }
 
     /// viol09 `FUN_1001c300`: the half lookup starts at 8 key bytes and stops widening at 3 units
     /// (or 4 bytes, or once a 5-digit right position has matched).
     fn lookup_half_v09(&mut self, key: &[u8; 5], half: u8, mode: i16) -> i16 {
         let mut plen: i32 = 8;
-        let mut range = self.half_range09(key, half, plen);
-        let got;
+        let (mut m, mut first, mut cnt) = self.half_range09_span(key, half, plen);
         if mode != 0 {
-            while range.is_empty() {
+            while cnt == 0 {
                 plen -= 1;
-                range = self.half_range09(key, half, plen);
+                (m, first, cnt) = self.half_range09_span(key, half, plen);
             }
-            let mut g = self.limit_half09(10, key, half, &range);
-            let mut units = self.sum_units(&g);
-            while units < 3 && plen > 4 && (range.is_empty() || key[3] % 10 != 5) {
+            self.limit_half09_into(10, key, half, m, first, cnt);
+            let mut units = self.sum_units(&self.tmp_a);
+            while units < 3 && plen > 4 && (cnt == 0 || key[3] % 10 != 5) {
                 plen -= 1;
-                range = self.half_range09(key, half, plen);
-                g = self.limit_half09(10, key, half, &range);
-                units = self.sum_units(&g);
+                (m, first, cnt) = self.half_range09_span(key, half, plen);
+                self.limit_half09_into(10, key, half, m, first, cnt);
+                units = self.sum_units(&self.tmp_a);
             }
-            got = g;
         } else {
-            if range.is_empty() {
+            if cnt == 0 {
                 return 0;
             }
-            got = self.limit_half09(10, key, half, &range);
+            self.limit_half09_into(10, key, half, m, first, cnt);
         }
         let base = self.lcount as usize;
-        for (i, &c) in got.iter().enumerate() {
-            self.lbuf[base + i] = c;
-        }
-        got.len() as i16
+        let len = self.tmp_a.len();
+        self.lbuf[base..base + len].copy_from_slice(&self.tmp_a);
+        len as i16
     }
 
     /// `FUN_10019380`: one class lookup for target `t`; returns the unit count of the classes added.
@@ -236,8 +244,7 @@ impl<'a> Selector<'a> {
             self.lookup_half09(key, half, mode)
         };
         self.lcount = self.lcount.wrapping_add(n);
-        let added: Vec<i32> = self.lbuf[base..base + n.max(0) as usize].to_vec();
-        self.sum_units(&added)
+        self.sum_lbuf_units(base, n.max(0) as usize)
     }
 
     /// `FUN_10019410`: context back-off lattice over the boundary position digits of the label.
@@ -462,16 +469,19 @@ impl<'a> Selector<'a> {
         if self.lcount == 0 {
             return 0;
         }
-        let m = self.sort_dedupe09();
-        let classes: Vec<i32> = if m < 0x1f {
-            self.lbuf[..m as usize].to_vec()
+        let m = self.sort_dedupe09() as usize;
+        if m < 0x1f {
+            let s = &mut self.slots[t];
+            s.classes.clear();
+            s.classes.extend_from_slice(&self.lbuf[..m]);
         } else {
-            let mut g = self.limit_whole09(&key);
-            g.sort_unstable();
-            g
-        };
-        let units = self.sum_units(&classes);
-        self.slots[t].classes = classes;
+            self.rank_classes09_into(m, None, BEAM, &key, 0);
+            let s = &mut self.slots[t];
+            s.classes.clear();
+            s.classes.extend_from_slice(&self.tmp_a);
+            s.classes.sort_unstable();
+        }
+        let units = self.sum_units(&self.slots[t].classes);
         self.slots[t].n_pref_classes = 0;
         (units >= if self.t09().viol { 3 } else { 10 }) as i32
     }
@@ -489,25 +499,36 @@ impl<'a> Selector<'a> {
                 r.half = 2;
                 if self.targets.len() <= t + 1 {
                     self.targets.push(r);
-                    self.slots.push(Slot::default());
                 } else {
                     self.targets[t + 1] = r;
+                }
+                if self.slots.len() <= t + 1 {
+                    self.slots.push(Slot::default());
+                } else {
+                    self.slots[t + 1].classes.clear();
+                    self.slots[t + 1].kept.clear();
+                    self.slots[t + 1].acc.clear();
+                    self.slots[t + 1].back.clear();
+                    self.slots[t + 1].n = 0;
+                    self.slots[t + 1].n_pref_classes = 0;
                 }
             }
             self.targets[t + h].idx = (self.word_ntargets[wi] as u8).wrapping_add(h as u8);
             self.lcount = 0;
             self.lattice09(&key, t + h, 1, words);
-            let m = self.sort_dedupe09();
-            let classes: Vec<i32> = if m < 0x1f {
-                self.lbuf[..m as usize].to_vec()
+            let m = self.sort_dedupe09() as usize;
+            if m < 0x1f {
+                let s = &mut self.slots[t + h];
+                s.classes.clear();
+                s.classes.extend_from_slice(&self.lbuf[..m]);
             } else {
-                let src: Vec<i32> = self.lbuf[..m as usize].to_vec();
                 let half = self.targets[t + h].half;
-                let mut g = self.limit_half09(BEAM, &key, half, &src);
-                g.sort_unstable();
-                g
-            };
-            self.slots[t + h].classes = classes;
+                self.rank_classes09_into(m, None, BEAM, &key, half);
+                let s = &mut self.slots[t + h];
+                s.classes.clear();
+                s.classes.extend_from_slice(&self.tmp_a);
+                s.classes.sort_unstable();
+            }
             self.slots[t + h].n_pref_classes = 0;
         }
         2
@@ -518,14 +539,22 @@ impl<'a> Selector<'a> {
         let t = self.t09();
         let mut n = 0usize;
         self.targets.clear();
-        self.slots.clear();
         for wi in first..first + nw {
             self.word_ntargets[wi] = 0;
             self.word_first_target[wi] = n;
             for k in 0..words[wi].ctx5.len() {
                 if self.targets.len() <= n {
                     self.targets.push(Target::default());
+                }
+                if self.slots.len() <= n {
                     self.slots.push(Slot::default());
+                } else {
+                    self.slots[n].classes.clear();
+                    self.slots[n].kept.clear();
+                    self.slots[n].acc.clear();
+                    self.slots[n].back.clear();
+                    self.slots[n].n = 0;
+                    self.slots[n].n_pref_classes = 0;
                 }
                 let w = &words[wi];
                 let mut s = 0usize;
@@ -557,7 +586,6 @@ impl<'a> Selector<'a> {
             }
         }
         self.targets.truncate(n);
-        self.slots.truncate(n);
         n
     }
 
@@ -635,12 +663,25 @@ impl<'a> Selector<'a> {
         if u < 0 { 0 } else { self.bank.flag.get(u as usize).copied().unwrap_or(0) }
     }
 
+    #[inline(always)]
+    fn slot_has_class09(&self, k: usize, cl: i32) -> bool {
+        let c = &self.slots[k].classes;
+        if c.len() == 1 {
+            c[0] == cl
+        } else if c.len() > 8 {
+            c.binary_search(&cl).is_ok()
+        } else {
+            c.contains(&cl)
+        }
+    }
+
     /// `FUN_10018720` (us_ScoreContiguity): runs of consecutive units through neighbouring targets'
     /// kept units / class lists; score `-(2 run [+1] + 100 wrun)`, then sort ascending.
     fn score_contiguity09(&mut self, t: usize) {
         let n = self.slots[t].n;
         let nt = self.targets.len();
         let wts = [2i32, 1, 1];
+        let h = self.targets[t].half;
         for c in 0..n {
             let u = self.c(c).id as i64;
             let (mut back, mut wback) = (0i32, 0i32);
@@ -677,7 +718,7 @@ impl<'a> Selector<'a> {
                     Some(&c) => c as i32,
                     None => break,
                 };
-                if !self.slots[k].classes.contains(&cl) {
+                if !self.slot_has_class09(k, cl) {
                     break;
                 }
                 fwd += 1;
@@ -697,7 +738,6 @@ impl<'a> Selector<'a> {
                 wb
             };
             let mut s2 = run as i32 * 2;
-            let h = self.targets[t].half;
             if (h == 1 && fwd > 0) || (h == 2 && back > 0) {
                 s2 += 1;
             }
@@ -710,31 +750,49 @@ impl<'a> Selector<'a> {
         self.sort_by_score(0, n);
     }
 
-    /// `FUN_10018230` (us_TargetCost).
-    fn target_cost09(&self, uid: i32, t: usize, feat: &[u8; 3], w: f32, words: &[Word]) -> f32 {
-        let tab = self.t09();
-        if tab.viol {
-            return self.target_cost_v09(uid, t, feat, w, words);
-        }
-        let tg = self.targets[t];
-        let word = &words[tg.word as usize];
-        let tl = word.ctx5[tg.phone as usize];
+    #[inline(always)]
+    fn target_cost09_fast(
+        &self,
+        tab: &super::classes::Tab09,
+        tg: Target,
+        tl: [u8; 5],
+        cl_tl0: u8,
+        cl_tl1: u8,
+        cl_tl2: u8,
+        keyl_tl0: u8,
+        keyr_tl2: u8,
+        t_hi: i16,
+        t_lo: i16,
+        t_d: i16,
+        strict_prev: bool,
+        strict_own: bool,
+        st_tl0: usize,
+        st_tl1: usize,
+        st_tl2: usize,
+        vow_tl0: bool,
+        vow_tl2: bool,
+        ka: usize,
+        kb: usize,
+        uid: i32,
+        feat: &[u8; 3],
+        w: f32,
+    ) -> f32 {
         let ul = self.bank.label5[uid as usize];
         let cl = |c: u8| tab.b(tab.collapse, c);
         let mut pen: i32 = 0;
         if ul[1] != tl[1] {
             pen = if tl[1] == 0x4b || ul[1] == 0x4b {
                 100
-            } else if cl(ul[1]) != cl(tl[1]) {
+            } else if cl(ul[1]) != cl_tl1 {
                 1000
             } else {
                 5
             };
         }
         if ul[0] != tl[0] && tg.half != 2 {
-            pen += if cl(ul[0]) == cl(tl[0]) {
+            pen += if cl(ul[0]) == cl_tl0 {
                 5
-            } else if tab.b(tab.key_l, ul[0]) == tab.b(tab.key_l, tl[0]) {
+            } else if tab.b(tab.key_l, ul[0]) == keyl_tl0 {
                 20
             } else {
                 50
@@ -745,36 +803,29 @@ impl<'a> Selector<'a> {
                 pen += 100;
             } else if ul[2] == 0x4b {
                 pen += 100;
-            } else if cl(ul[2]) == cl(tl[2]) {
+            } else if cl(ul[2]) == cl_tl2 {
                 if tl[2] != 0x5b {
                     pen += 5;
                 }
-            } else if tab.b(tab.key_r, ul[2]) == tab.b(tab.key_r, tl[2]) {
+            } else if tab.b(tab.key_r, ul[2]) == keyr_tl2 {
                 pen += 20;
             } else {
                 pen += 50;
             }
         }
-        let t_hi = (tl[3] / 10) as i16;
-        let t_lo = (tl[3] % 10) as i16;
         let u_hi = (ul[3] / 10) as i16;
         let mut u_lo = (ul[3] % 10) as i16;
         if u_lo == 6 {
             u_lo = 4;
         }
-        let prev_flag = if tg.word > 0 { words[tg.word as usize - 1].flag } else { 0 };
-        let mut p = if t_hi < 4
-            && u_hi < 4
-            && (tg.word == 0 || prev_flag != 1 || t_hi == 0 || t_hi == u_hi)
-        {
+        let mut p = if t_hi < 4 && u_hi < 4 && (!strict_prev || t_hi == 0 || t_hi == u_hi) {
             tab.i(tab.pos_a, (u_hi + t_hi * 4) as usize)
         } else {
             1000
         };
-        if t_lo > 5 || u_lo > 5 || (word.flag == 1 && t_lo != 0 && t_lo != u_lo) {
+        if t_lo > 5 || u_lo > 5 || (strict_own && t_lo != 0 && t_lo != u_lo) {
             p += 1000;
         }
-        let t_d = (tl[4] % 10) as i16;
         let mut u_d = (ul[4] % 10) as i16;
         if u_d == 6 {
             u_d = 4;
@@ -785,16 +836,17 @@ impl<'a> Selector<'a> {
             pen += p + 1000;
         }
         let st = |c: u8| tab.b(tab.stress, c) as usize;
-        if st(tl[1]) == st(ul[1]) {
-            if tab.b(tab.vowel, tl[0]) == 0 || (tl[1] != 0x36 && tl[1] != 0x2b) {
-                if t_lo == 0 && tab.b(tab.vowel, tl[2]) != 0 {
-                    pen += tab.i(tab.st_b, st(tl[2]) * 3 + st(ul[2]));
+        let st_ul1 = st(ul[1]);
+        if st_tl1 == st_ul1 {
+            if !vow_tl0 || (tl[1] != 0x36 && tl[1] != 0x2b) {
+                if t_lo == 0 && vow_tl2 {
+                    pen += tab.i(tab.st_b, st_tl2 * 3 + st(ul[2]));
                 }
             } else {
-                pen += tab.i(tab.st_a, st(tl[0]) * 3 + st(ul[0]));
+                pen += tab.i(tab.st_a, st_tl0 * 3 + st(ul[0]));
             }
         } else {
-            pen += tab.i(tab.st_a, st(tl[1]) * 3 + st(ul[1]));
+            pen += tab.i(tab.st_a, st_tl1 * 3 + st_ul1);
         }
         let fdom = self.file_domain(uid);
         if fdom == 100 {
@@ -810,11 +862,6 @@ impl<'a> Selector<'a> {
         let dd = self.sd.get(feat[0], self.bank.dur_code[uid as usize]);
         let mut cont: f32;
         if tg.unvoiced == 0 {
-            let (ka, kb) = match tg.half {
-                1 => (0usize, 1usize),
-                2 => (1, 2),
-                _ => (0, 2),
-            };
             let b = &self.bank.bounds[uid as usize];
             let fa = self.sd.get(feat[1], b[ka].feat_f);
             let fb = self.sd.get(feat[2], b[kb].feat_f);
@@ -1036,15 +1083,77 @@ impl<'a> Selector<'a> {
             }
         }
         let one = 1.0f64;
-        for i in 0..count {
-            let cd = *self.c(i);
-            let mut r = ((cd.run as i32) as f32 as f64 / TWO) as f32;
-            if r <= 1.0 {
-                r = 1.0;
+        let tab = self.t09();
+        if tab.viol {
+            for i in 0..count {
+                let cd = *self.c(i);
+                let mut r = ((cd.run as i32) as f32 as f64 / TWO) as f32;
+                if r <= 1.0 {
+                    r = 1.0;
+                }
+                let w = (one / ((cd.wrun as i32) as f32 as f64 + r as f64)) as f32;
+                let tc = self.target_cost_v09(cd.id, t, &feat, w, words);
+                self.cm(i).tc = tc;
             }
-            let w = (one / ((cd.wrun as i32) as f32 as f64 + r as f64)) as f32;
-            let tc = self.target_cost09(cd.id, t, &feat, w, words);
-            self.cm(i).tc = tc;
+        } else {
+            let tg = self.targets[t];
+            let word = &words[tg.word as usize];
+            let tl = word.ctx5[tg.phone as usize];
+            let cl_tl0 = tab.b(tab.collapse, tl[0]);
+            let cl_tl1 = tab.b(tab.collapse, tl[1]);
+            let cl_tl2 = tab.b(tab.collapse, tl[2]);
+            let keyl_tl0 = tab.b(tab.key_l, tl[0]);
+            let keyr_tl2 = tab.b(tab.key_r, tl[2]);
+            let t_hi = (tl[3] / 10) as i16;
+            let t_lo = (tl[3] % 10) as i16;
+            let t_d = (tl[4] % 10) as i16;
+            let prev_flag = if tg.word > 0 { words[tg.word as usize - 1].flag } else { 0 };
+            let strict_prev = tg.word != 0 && prev_flag == 1;
+            let strict_own = word.flag == 1;
+            let st_tl0 = tab.b(tab.stress, tl[0]) as usize;
+            let st_tl1 = tab.b(tab.stress, tl[1]) as usize;
+            let st_tl2 = tab.b(tab.stress, tl[2]) as usize;
+            let vow_tl0 = tab.b(tab.vowel, tl[0]) != 0;
+            let vow_tl2 = tab.b(tab.vowel, tl[2]) != 0;
+            let (ka, kb) = match tg.half {
+                1 => (0usize, 1usize),
+                2 => (1, 2),
+                _ => (0, 2),
+            };
+            for i in 0..count {
+                let cd = *self.c(i);
+                let mut r = ((cd.run as i32) as f32 as f64 / TWO) as f32;
+                if r <= 1.0 {
+                    r = 1.0;
+                }
+                let w = (one / ((cd.wrun as i32) as f32 as f64 + r as f64)) as f32;
+                let tc = self.target_cost09_fast(
+                    &tab,
+                    tg,
+                    tl,
+                    cl_tl0,
+                    cl_tl1,
+                    cl_tl2,
+                    keyl_tl0,
+                    keyr_tl2,
+                    t_hi,
+                    t_lo,
+                    t_d,
+                    strict_prev,
+                    strict_own,
+                    st_tl0,
+                    st_tl1,
+                    st_tl2,
+                    vow_tl0,
+                    vow_tl2,
+                    ka,
+                    kb,
+                    cd.id,
+                    &feat,
+                    w,
+                );
+                self.cm(i).tc = tc;
+            }
         }
         let kept_n;
         if count > 30 {
@@ -1065,7 +1174,12 @@ impl<'a> Selector<'a> {
         } else {
             kept_n = count;
         }
-        self.slots[t].kept = (0..kept_n).map(|i| self.c(i).id).collect();
+        self.slots[t].kept.clear();
+        self.slots[t].kept.reserve(kept_n);
+        for i in 0..kept_n {
+            let id = self.c(i).id;
+            self.slots[t].kept.push(id);
+        }
         self.slots[t].n = kept_n;
         feat
     }
@@ -1094,25 +1208,35 @@ impl<'a> Selector<'a> {
         };
         let cur_c = words[cur.word as usize].ctx5[cur.phone as usize][1];
         let prev_c = words[prev.word as usize].ctx5[prev.phone as usize][1];
+        let vowel_prev_c = tab.b(tab.vowel, prev_c) != 0;
+        let vowel_cur_c = tab.b(tab.vowel, cur_c) != 0;
+        let vowel_adj_pair = (vowel_prev_c && tab.b(tab.j_prev, cur_c) != 0)
+            || (tab.b(tab.j_next, prev_c) != 0 && vowel_cur_c);
         let wc = tab.f(tab.join_w, jtype * 3);
         let wf = tab.f(tab.join_w, jtype * 3 + 1);
         let wb = tab.f(tab.join_w, jtype * 3 + 2);
         let tc_div = tab.f(tab.tc_div, 0) as f64;
         let n_cur = self.slots[t].n;
         let n_prev = self.slots[t - 1].n;
-        let mut acc = vec![0f32; n_cur];
-        let mut back = vec![0i16; n_cur];
+        self.tmp_acc.resize(n_cur, 0.0);
+        self.tmp_back.resize(n_cur, 0);
+        let half2 = cur.half == 2;
         for j in 0..n_cur {
             let u = self.slots[t].kept[j];
             let ul = self.bank.label5[u as usize];
             let ub = self.bank.bounds[u as usize];
+            let ud_exp = self.file_domain(u) == 0x0c;
             let tc2 = (self.c(j).tc as f64 / tc_div) as f32;
+            let ul3_div10_zero = ul[3] / 10 == 0;
+            let jf_ul0_zero = tab.b(tab.j_flag, ul[0]) == 0;
+            let jf_ul1_zero = tab.b(tab.j_flag, ul[1]) == 0;
+            let edge_ul1_nz = tab.b(tab.edge_sub, ul[1]) != 0;
             for k in 0..n_prev {
                 let p = self.slots[t - 1].kept[k];
                 let pl = self.bank.label5[p as usize];
                 let pb = self.bank.bounds[p as usize];
                 let join: f32;
-                if (u == p && cur.half == 2) || (u - 1 == p && self.bank.flag[p as usize] == 1) {
+                if (u == p && half2) || (u - 1 == p && self.bank.flag[p as usize] == 1) {
                     join = 0.0;
                 } else {
                     let cep = self.cep.get(ub[start_k].cep, pb[end_k].cep);
@@ -1123,8 +1247,8 @@ impl<'a> Selector<'a> {
                     join = (x + TWO) as f32;
                 }
                 let mut pen: i32 = 0;
-                if cur.half == 2 {
-                    if tab.b(tab.vowel, prev_c) != 0 && p != u {
+                if half2 {
+                    if vowel_prev_c && p != u {
                         pen = 20;
                     }
                     if pl[3] != ul[3] {
@@ -1136,7 +1260,7 @@ impl<'a> Selector<'a> {
                 } else {
                     pen = tab.i(tab.pos_j, (ul[3] / 10) as usize + (pl[3] % 10) as usize * 6);
                     if pl[1] != ul[0] {
-                        if tab.b(tab.j_flag, pl[1]) == 0 && tab.b(tab.j_flag, ul[0]) == 0 {
+                        if tab.b(tab.j_flag, pl[1]) == 0 && jf_ul0_zero {
                             if tab.b(tab.edge_sub, pl[1]) != 0 {
                                 pen += 100;
                             }
@@ -1145,24 +1269,20 @@ impl<'a> Selector<'a> {
                         }
                     }
                     if pl[2] != ul[1] {
-                        if tab.b(tab.j_flag, pl[2]) == 0 && tab.b(tab.j_flag, ul[1]) == 0 {
-                            if tab.b(tab.edge_sub, ul[1]) != 0 {
+                        if tab.b(tab.j_flag, pl[2]) == 0 && jf_ul1_zero {
+                            if edge_ul1_nz {
                                 pen += 100;
                             }
                         } else {
                             pen += 1000;
                         }
                     }
-                    if ul[3] / 10 == 0
-                        && ((tab.b(tab.vowel, prev_c) != 0 && tab.b(tab.j_prev, cur_c) != 0)
-                            || (tab.b(tab.j_next, prev_c) != 0 && tab.b(tab.vowel, cur_c) != 0))
-                        && p != u - 1
-                    {
+                    if ul3_div10_zero && vowel_adj_pair && p != u - 1 {
                         pen += 10;
                     }
                 }
                 let mut j2 = (pen as f32 as f64 + join as f64) as f32;
-                if self.file_domain(p) == 0x0c && self.file_domain(u) != 0x0c {
+                if !ud_exp && self.file_domain(p) == 0x0c {
                     j2 = (j2 as f64 + TWOTHOUSAND) as f32;
                 }
                 let v = j2 as f64 + tc2 as f64;
@@ -1170,11 +1290,11 @@ impl<'a> Selector<'a> {
                 self.scratch[k] = v as f32;
             }
             let best = argmin(&self.scratch[..n_prev]);
-            back[j] = best as i16;
-            acc[j] = self.scratch[best];
+            self.tmp_back[j] = best as i16;
+            self.tmp_acc[j] = self.scratch[best];
         }
-        self.slots[t].acc = acc;
-        self.slots[t].back = back;
+        std::mem::swap(&mut self.slots[t].acc, &mut self.tmp_acc);
+        std::mem::swap(&mut self.slots[t].back, &mut self.tmp_back);
     }
 
     /// `FUN_10019d90` (us_BeamPrune): drops candidates above `mean + (mean - min) / 4` unless they
@@ -1184,10 +1304,10 @@ impl<'a> Selector<'a> {
         if n <= 10 {
             return;
         }
-        let acc = self.slots[t].acc.clone();
-        let mut sum = acc[0];
-        let mut mn = acc[0];
-        for &a in &acc[1..n] {
+        let s_acc = &self.slots[t].acc;
+        let mut sum = s_acc[0];
+        let mut mn = s_acc[0];
+        for &a in &s_acc[1..n] {
             sum = (sum as f64 + a as f64) as f32;
             if a < mn {
                 mn = a;
@@ -1198,9 +1318,10 @@ impl<'a> Selector<'a> {
         let thr = (1.0f32 as f64 * spread as f64 + mean as f64) as f32;
         let mut w = 0usize;
         for j in 0..n {
-            if acc[j] <= thr || self.c(j).fwd_run != 0 {
+            let a = self.slots[t].acc[j];
+            if a <= thr || self.c(j).fwd_run != 0 {
                 let s = &mut self.slots[t];
-                s.acc[w] = acc[j];
+                s.acc[w] = a;
                 s.back[w] = s.back[j];
                 s.kept[w] = s.kept[j];
                 w += 1;
@@ -1216,6 +1337,29 @@ impl<'a> Selector<'a> {
     /// `FUN_1001a760` (us_SelectUnitsForPhrase). `final_type` is the sentence type byte (4 / 5 / 6)
     /// for the last phrase of a sentence and 4 otherwise.
     pub(super) fn select_phrase09(&mut self, words: &mut [Word], first: usize, nw: usize, final_type: u8) -> PhraseResult {
+        self.select_phrase09_core(words, first, nw, final_type, true)
+    }
+
+    /// Fast 2009 selection for synthesis: skips debug clones and returns borrowed `(targets, uids)` slices.
+    pub(super) fn select_phrase09_fast(
+        &mut self,
+        words: &mut [Word],
+        first: usize,
+        nw: usize,
+        final_type: u8,
+    ) -> (&[Target], &[u32]) {
+        let _ = self.select_phrase09_core(words, first, nw, final_type, false);
+        (&self.targets, &self.out_uids)
+    }
+
+    fn select_phrase09_core(
+        &mut self,
+        words: &mut [Word],
+        first: usize,
+        nw: usize,
+        final_type: u8,
+        debug: bool,
+    ) -> PhraseResult {
         self.final_type = final_type;
         if self.word_first_target.len() < words.len() {
             self.word_first_target.resize(words.len(), 0);
@@ -1223,41 +1367,59 @@ impl<'a> Selector<'a> {
         }
         let tc_div = self.t09().f(self.t09().tc_div, 0) as f64;
         let mut res = PhraseResult::default();
+        self.out_uids.clear();
         let n = self.build_targets09(words, first, nw);
         if n == 0 {
             return res;
         }
-        res.feats.push(self.get_candidates09(0, words));
-        res.cands.push((0..self.slots[0].n).map(|i| *self.c(i)).collect());
-        res.kept_after_get.push(self.slots[0].kept.clone());
+        let f0 = self.get_candidates09(0, words);
+        if debug {
+            res.feats.push(f0);
+            res.cands.push((0..self.slots[0].n).map(|i| *self.c(i)).collect());
+            res.kept_after_get.push(self.slots[0].kept.clone());
+        }
         let n0 = self.slots[0].n;
         let viol = self.t09().viol;
-        self.slots[0].acc = (0..n0).map(|i| if viol { (tc_div * self.c(i).tc as f64) as f32 } else { (self.c(i).tc as f64 / tc_div) as f32 }).collect();
-        self.slots[0].back = vec![0; n0];
+        self.slots[0].acc.clear();
+        if viol {
+            self.slots[0].acc.extend((0..n0).map(|i| (tc_div * self.pool[self.ptrs[i]].tc as f64) as f32));
+        } else {
+            self.slots[0].acc.extend((0..n0).map(|i| (self.pool[self.ptrs[i]].tc as f64 / tc_div) as f32));
+        }
+        self.slots[0].back.clear();
+        self.slots[0].back.resize(n0, 0);
         for t in 1..n {
-            res.feats.push(self.get_candidates09(t, words));
-            res.cands.push((0..self.slots[t].n).map(|i| *self.c(i)).collect());
-            res.kept_after_get.push(self.slots[t].kept.clone());
+            let ft = self.get_candidates09(t, words);
+            if debug {
+                res.feats.push(ft);
+                res.cands.push((0..self.slots[t].n).map(|i| *self.c(i)).collect());
+                res.kept_after_get.push(self.slots[t].kept.clone());
+            }
             self.join_step09(t, words);
             self.beam_prune09(t);
         }
-        let mut path = vec![0i16; n];
-        path[n - 1] = argmin(&self.slots[n - 1].acc) as i16;
+        self.tmp_back.resize(n, 0);
+        self.tmp_back[n - 1] = argmin(&self.slots[n - 1].acc) as i16;
         for t in (1..n).rev() {
-            path[t - 1] = self.slots[t].back[path[t] as usize];
+            self.tmp_back[t - 1] = self.slots[t].back[self.tmp_back[t] as usize];
         }
-        res.uids = (0..n).map(|t| self.slots[t].kept[path[t] as usize] as u32).collect();
+        for t in 0..n {
+            self.out_uids.push(self.slots[t].kept[self.tmp_back[t] as usize] as u32);
+        }
         if let Some((cand_cnt, sel_cnt)) = self.history.as_mut() {
             for t in 0..n {
                 for &u in &self.slots[t].kept {
                     cand_cnt[u as usize] += 1;
                 }
-                sel_cnt[res.uids[t] as usize] += 1;
+                sel_cnt[self.out_uids[t] as usize] += 1;
             }
         }
-        res.path = path;
-        res.targets = self.targets.clone();
-        res.slots = self.slots.clone();
+        if debug {
+            res.uids = self.out_uids.clone();
+            res.path = self.tmp_back[..n].to_vec();
+            res.targets = self.targets.clone();
+            res.slots = self.slots[..n].to_vec();
+        }
         res
     }
 }
