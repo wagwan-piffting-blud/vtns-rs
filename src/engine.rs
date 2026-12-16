@@ -514,16 +514,19 @@ impl Engine {
         let era = Era::detect(&bank, &m16, Lang::Eng)?;
         let cep = CepDist::load(&m16.join("ttsdata").join("dist_tbl").join("cepdist.tbl"))?;
         let sd = ScalarDist::build();
-        let (cls, trees, lex, fe) = if era.is_2009() || era.is_2004() {
-            let trees = if matches!(era, Era::Paul09 | Era::Paul04) {
+        let (cls, trees, lex, fe) = if era.is_2004() {
+            // Paul04 uses `Paul04::cls` and `Paul04::fe.lex`, so skip the 2009/2014 structures.
+            let trees = Trees::load_tree2(&m16.join("ttsdata").join("tree"))?;
+            let fe = text::Fe { era, ..Default::default() };
+            (Classes::default(), trees, Lexicon::default(), fe)
+        } else if era.is_2009() {
+            let trees = if era == Era::Paul09 {
                 Trees::load_tree2(&m16.join("ttsdata").join("tree"))?
             } else {
                 Trees::load(&m16.join("ttsdata").join("tree3"))?
             };
-            // Paul04 selects with `Paul04::cls`; these paul09 tables only fill the field.
-            // The 2004 install has its own front end (`Paul04::fe`); this one stays empty.
-            let fe = if era.is_2004() { text::Fe { era, ..Default::default() } } else { text::Fe::load_era(&common, era)? };
-            (Classes::build_era(&bank, if era.is_2004() { Era::Paul09 } else { era }), trees, Lexicon::open_era(&dict, era)?, fe)
+            let fe = text::Fe::load_era(&common, era)?;
+            (Classes::build_era(&bank, era), trees, Lexicon::open_era(&dict, era)?, fe)
         } else {
             (Classes::build(&bank), Trees::load(&m16.join("ttsdata").join("tree3"))?, Lexicon::open(&dict)?, text::Fe::load(&common)?)
         };
@@ -538,32 +541,82 @@ impl Engine {
     /// The 2004 pipeline: `engine04::front04`, the linguistic stage, SS passes, prosody, `Selector04` and
     /// `engine04::synth_request04`. The 2004 DLL has no comma-pause or emphasis setting.
     fn speak04(&self, p: &Paul04, text: &[u8]) -> io::Result<(Vec<i16>, Vec<usize>)> {
-        use crate::engine04::{front04, sentence04, synth_request04};
-        use crate::ling04::sentence::{self as s04, Ss04};
-        let mut ch = crate::wave04::Channel04::default();
-        ch.apply(self.chan.pitch, self.chan.speed, self.chan.volume, self.chan.sent_pause_ms);
-        let mut sel = crate::unitsel04::Selector04::new(&self.bank, &p.cls, &self.cep, &self.sd);
-        let mut ws = Ws::new();
-        let mut sents = Vec::new();
-        for f in front04(&p.fe, text, &ch) {
-            let mut wa = f.wa;
-            crate::ling04::merge::analyze(&mut wa, &mut ws, &p.fe.lex, 0);
-            let mut ss = Ss04::new();
-            ss.set_i16(2, wa.n() as i16);
-            s04::build_words(&mut ss, &wa);
-            if !s04::assign_breaks(&mut ss, &f.brk) {
-                continue;
-            }
-            s04::build_contexts(&mut ss);
-            sents.push(sentence04(&mut ss, &self.trees, &mut sel, &f.rates, &ch));
+        use std::cell::RefCell;
+        struct Scratch04 {
+            ws: Ws,
+            ws_dirty: bool,
+            ss: crate::ling04::sentence::Ss04,
+            ss_dirty: bool,
+            sel_state: crate::unitsel04::SelectorState04,
+            words_buf: Vec<crate::unitsel04::Word04>,
+            win: crate::wave::DecodeWindow,
+            wave_sc: crate::wave04::PhraseScratch04,
         }
-        let s = synth_request04(&self.bank, &sents, &ch)?;
-        let mut end = 0usize;
-        let ends = s.chunks.iter().map(|&b| {
-            end += b / 2;
-            end
-        });
-        Ok((s.pcm, ends.collect()))
+        impl Scratch04 {
+            fn new() -> Self {
+                Scratch04 {
+                    ws: Ws::new(),
+                    ws_dirty: false,
+                    ss: crate::ling04::sentence::Ss04::new(),
+                    ss_dirty: false,
+                    sel_state: crate::unitsel04::SelectorState04::default(),
+                    words_buf: Vec::new(),
+                    win: crate::wave::DecodeWindow::default(),
+                    wave_sc: crate::wave04::PhraseScratch04::default(),
+                }
+            }
+        }
+        std::thread_local! {
+            static SCRATCH04: RefCell<Scratch04> = RefCell::new(Scratch04::new());
+        }
+        let run = |sc: &mut Scratch04| -> io::Result<(Vec<i16>, Vec<usize>)> {
+            use crate::engine04::{front04, sentence04_with, synth_request04_with};
+            use crate::ling04::sentence as s04;
+            let mut ch = crate::wave04::Channel04::default();
+            ch.apply(self.chan.pitch, self.chan.speed, self.chan.volume, self.chan.sent_pause_ms);
+            let mut sel = crate::unitsel04::Selector04::with_state(
+                &self.bank,
+                &p.cls,
+                &self.cep,
+                &self.sd,
+                std::mem::take(&mut sc.sel_state),
+            );
+            let mut sents = Vec::new();
+            for f in front04(&p.fe, text, &ch) {
+                let mut wa = f.wa;
+                if sc.ws_dirty {
+                    sc.ws.b.fill(0);
+                }
+                sc.ws_dirty = true;
+                crate::ling04::merge::analyze(&mut wa, &mut sc.ws, &p.fe.lex, 0);
+                if sc.ss_dirty {
+                    sc.ss.b.fill(0);
+                }
+                sc.ss_dirty = true;
+                sc.ss.set_i16(2, wa.n() as i16);
+                s04::build_words(&mut sc.ss, &wa);
+                if !s04::assign_breaks(&mut sc.ss, &f.brk) {
+                    continue;
+                }
+                s04::build_contexts(&mut sc.ss);
+                sents.push(sentence04_with(&mut sc.ss, &self.trees, &mut sel, &mut sc.words_buf, &f.rates, &ch));
+            }
+            sc.sel_state = sel.into_state();
+            let s = synth_request04_with(&self.bank, &sents, &ch, &mut sc.win, &mut sc.wave_sc)?;
+            let mut end = 0usize;
+            let ends = s.chunks.iter().map(|&b| {
+                end += b / 2;
+                end
+            });
+            Ok((s.pcm, ends.collect()))
+        };
+        SCRATCH04.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut guard) => run(&mut guard),
+            Err(_) => {
+                let mut tmp = Scratch04::new();
+                run(&mut tmp)
+            }
+        })
     }
 
     /// `VT_SetPitchSpeedVolumePause_ENG` / `VT_SetCommaPause_ENG` /

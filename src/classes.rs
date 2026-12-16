@@ -331,6 +331,7 @@ pub fn cmp_prefix(a: &[u8], b: &[u8], n: usize) -> i32 {
     0
 }
 
+#[derive(Default)]
 pub struct Classes {
     pub lang: Lang,
     pub key: Vec<[u8; 5]>,
@@ -360,22 +361,33 @@ impl Classes {
     pub fn build_era(bank: &Bank, era: Era) -> Classes {
         let t = Tab09::for_era(era).expect("2009 selection tables for this build");
         let n = bank.len();
-        let keys: Vec<[u8; 7]> = bank.label5.iter().map(|l| class_key09(&t, l)).collect();
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        order.sort_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]).then(a.cmp(&b)));
+        let mut packed: Vec<u128> = bank
+            .label5
+            .iter()
+            .enumerate()
+            .map(|(u, l)| {
+                let k = class_key09(&t, l);
+                let hi = u64::from_be_bytes([0, k[0], k[1], k[2], k[3], k[4], k[5], k[6]]);
+                ((hi as u128) << 32) | (u as u128)
+            })
+            .collect();
+        packed.sort_unstable();
+        let order: Vec<u32> = packed.iter().map(|&p| p as u32).collect();
         let mut cls = Classes {
             lang: Lang::Eng,
             key: Vec::new(),
             count: Vec::new(),
             start: Vec::new(),
-            units: order.clone(),
+            units: order,
             class_of: vec![0; n],
             half_order: [Vec::new(), Vec::new()],
             half_keys: [Vec::new(), Vec::new()],
             key7: Vec::new(),
         };
-        for (i, &u) in order.iter().enumerate() {
-            let k = keys[u as usize];
+        for (i, &p) in packed.iter().enumerate() {
+            let u = p as u32;
+            let kb = ((p >> 32) as u64).to_be_bytes();
+            let k = [kb[1], kb[2], kb[3], kb[4], kb[5], kb[6], kb[7]];
             if cls.key7.last() != Some(&k) {
                 cls.key7.push(k);
                 cls.count.push(0);
@@ -432,22 +444,33 @@ impl Classes {
 
     pub fn build_lang(bank: &Bank, lang: Lang) -> Classes {
         let n = bank.len();
-        let keys: Vec<[u8; 5]> = bank.label.iter().map(|l| class_key_lang(l, lang)).collect();
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        order.sort_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]).then(a.cmp(&b)));
+        let mut packed: Vec<u128> = bank
+            .label
+            .iter()
+            .enumerate()
+            .map(|(u, l)| {
+                let k = class_key_lang(l, lang);
+                let hi = u64::from_be_bytes([0, 0, 0, k[0], k[1], k[2], k[3], k[4]]);
+                ((hi as u128) << 32) | (u as u128)
+            })
+            .collect();
+        packed.sort_unstable();
+        let order: Vec<u32> = packed.iter().map(|&p| p as u32).collect();
         let mut cls = Classes {
             lang,
             key: Vec::new(),
             count: Vec::new(),
             start: Vec::new(),
-            units: order.clone(),
+            units: order,
             class_of: vec![0; n],
             half_order: [Vec::new(), Vec::new()],
             half_keys: [Vec::new(), Vec::new()],
             key7: Vec::new(),
         };
-        for (i, &u) in order.iter().enumerate() {
-            let k = keys[u as usize];
+        for (i, &p) in packed.iter().enumerate() {
+            let u = p as u32;
+            let kb = ((p >> 32) as u64).to_be_bytes();
+            let k = [kb[3], kb[4], kb[5], kb[6], kb[7]];
             if cls.key.last() != Some(&k) {
                 cls.key.push(k);
                 cls.count.push(0);

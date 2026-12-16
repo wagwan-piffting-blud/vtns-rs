@@ -151,6 +151,8 @@ pub struct Bank {
     pub dur_code: Vec<u8>,
     /// Per global unit: start / middle / end boundary features.
     pub bounds: Vec<[Boundary; 3]>,
+    /// Cached `pools[f].domain` per pool index.
+    pub domain_of_file: Vec<u8>,
 }
 
 fn bad(msg: String) -> io::Error {
@@ -175,6 +177,7 @@ impl Bank {
             flag: Vec::new(),
             dur_code: Vec::new(),
             bounds: Vec::new(),
+            domain_of_file: Vec::new(),
         };
         for _ in 0..count {
             let file = tok.next().ok_or_else(|| bad("dblist truncated".into()))?;
@@ -272,10 +275,12 @@ impl Bank {
             p += 4 * nn;
         }
         let name = file.trim_start_matches("unit-").trim_end_matches(".idx").to_string();
+        let domain = if layout == IdxLayout::V2009 { domain_from_tag09(tag) } else { domain_from_tag(tag) };
+        self.domain_of_file.push(domain);
         self.pools.push(Pool {
             name,
             tag: tag.to_string(),
-            domain: if layout == IdxLayout::V2009 { domain_from_tag09(tag) } else { domain_from_tag(tag) },
+            domain,
             base: start as u32,
             n,
             idx: RandomFile::open(&path)?,
@@ -312,19 +317,34 @@ impl Bank {
     /// these spans tile each `.upm` file exactly. `periods` holds the first,
     /// shared and last bytes, and `half1_len`/`half2_len`/decoded length are
     /// twice the sums of side 1, side 2 and the whole span.
-    pub fn pitch_marks(&self, unit: u32, pr: &Primary) -> io::Result<Vec<u8>> {
+    /// Raw pitch-mark bytes into `out`, reusing its capacity.
+    pub fn pitch_marks_into(&self, unit: u32, pr: &Primary, out: &mut Vec<u8>) -> io::Result<()> {
         let (pool, _) = self.locate(unit);
         let n = (pr.pm1 as usize + pr.pm2 as usize).saturating_sub(1);
-        let mut v = vec![0u8; n];
-        pool.upm.read_at(&mut v, pr.pm_pos as u64)?;
+        out.resize(n, 0);
+        pool.upm.read_at(out, pr.pm_pos as u64)
+    }
+
+    pub fn pitch_marks(&self, unit: u32, pr: &Primary) -> io::Result<Vec<u8>> {
+        let mut v = Vec::new();
+        self.pitch_marks_into(unit, pr, &mut v)?;
         Ok(v)
+    }
+
+    /// Decode unmodified samples of one unit into `out`, reusing `coded` and `out`.
+    pub fn decode_into(&self, unit: u32, pr: &Primary, coded: &mut Vec<u8>, out: &mut Vec<i16>) -> io::Result<()> {
+        let (pool, _) = self.locate(unit);
+        coded.resize(pr.coded_size as usize, 0);
+        pool.dat.read_at(coded, pr.pcm_pos as u64)?;
+        out.clear();
+        shorten::decode_into(coded, out).map_err(|e| bad(format!("unit {}: {:?}", unit, e)))
     }
 
     /// Decoded, unmodified samples of one unit.
     pub fn decode(&self, unit: u32, pr: &Primary) -> io::Result<Vec<i16>> {
-        let (pool, _) = self.locate(unit);
-        let mut coded = vec![0u8; pr.coded_size as usize];
-        pool.dat.read_at(&mut coded, pr.pcm_pos as u64)?;
-        shorten::decode(&coded).map_err(|e| bad(format!("unit {}: {:?}", unit, e)))
+        let mut coded = Vec::new();
+        let mut out = Vec::new();
+        self.decode_into(unit, pr, &mut coded, &mut out)?;
+        Ok(out)
     }
 }

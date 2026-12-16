@@ -65,22 +65,28 @@ pub fn ola_unmodified04(tail: &mut Tail04, src: &[i16], rec: &Record, has_next: 
     let len = rec.len;
     let tl = tail.len;
     let n = if has_next { len - rec.ovl_r as i32 } else { len };
+    let n_pos = n.max(0) as usize;
     let g = |i: i32| -> i16 { if i >= 0 { src.get(i as usize).copied().unwrap_or(0) } else { 0 } };
-    for j in 0..n.max(0) {
-        let v = if j < tl {
-            let den = 2 * tl + 1;
+    region.reserve(n_pos);
+    let fade_n = tl.min(n).max(0);
+    if fade_n > 0 {
+        let den = 2 * tl + 1;
+        for j in 0..fade_n {
             let hf = hann((tl + j + 1) * HANN_LAST / den) as f64;
             let hr = hann((j + 1) * HANN_LAST / den) as f64;
             let t = tail.samples.get(j as usize).copied().unwrap_or(0) as f64;
-            clamp_f32((t * hf + g(j) as f64 * hr) as f32)
-        } else {
-            g(j)
-        };
-        region.push(v);
+            region.push(clamp_f32((t * hf + g(j) as f64 * hr) as f32));
+        }
+    }
+    for j in fade_n..n.max(0) {
+        region.push(g(j));
     }
     if has_next {
         let k = rec.ovl_r as i32;
-        tail.samples = (0..k.max(0)).map(|i| g(len - k + i)).collect();
+        tail.samples.clear();
+        for i in 0..k.max(0) {
+            tail.samples.push(g(len - k + i));
+        }
         tail.len = k;
     } else {
         tail.len = 0;
@@ -134,35 +140,39 @@ pub fn nearest_epoch04(t: i32, ep: &[Epoch04]) -> Option<usize> {
     Some(best)
 }
 
-struct Region {
-    v: Vec<i16>,
+#[derive(Default)]
+struct PsolaScratch04 {
+    dst: Vec<i16>,
+    grain: Vec<i16>,
 }
 
-impl Region {
-    fn put(&mut self, i: i32, x: i16) {
-        let i = i as usize;
-        if self.v.len() <= i {
-            self.v.resize(i + 1, 0);
-        }
-        self.v[i] = x;
-    }
-
-    fn at(&self, i: i32) -> i16 {
-        if i >= 0 { self.v.get(i as usize).copied().unwrap_or(0) } else { 0 }
-    }
+/// Reusable scratch buffers across `generate_phrase04_with` calls.
+#[derive(Default)]
+pub struct PhraseScratch04 {
+    raw_upm: Vec<u8>,
+    pm: Vec<i16>,
+    psola: PsolaScratch04,
+    pub trace: Vec<RecTrace04>,
+    pub uids: Vec<u32>,
 }
 
-/// `FUN_100211b0`: pitch-synchronous overlap-add of Hann-windowed grains of `pl + pr` samples. Returns the
-/// number of samples committed to the output (`op` while a tail is kept for the next record, else `lim`).
-pub fn psola04(tail: &mut Tail04, src: &[i16], ep: &[Epoch04], has_next: bool, region: &mut Vec<i16>) -> i32 {
+fn psola04_with(
+    tail: &mut Tail04,
+    src: &[i16],
+    ep: &[Epoch04],
+    has_next: bool,
+    region: &mut Vec<i16>,
+    sc: &mut PsolaScratch04,
+) -> i32 {
     let tl0 = tail.len;
     let mut op: i32 = 0;
     let mut lim: i32 = match ep.first() {
         Some(e) => e.pl,
         None => return 0,
     };
-    let mut out = Region { v: Vec::new() };
+    sc.dst.clear();
     let s = |i: i32| -> f64 { if i >= 0 { src.get(i as usize).copied().unwrap_or(0) as f64 } else { 0.0 } };
+    let at_dst = |v: &[i16], i: i32| -> i16 { if i >= 0 { v.get(i as usize).copied().unwrap_or(0) } else { 0 } };
     let mut cur = nearest_epoch04(lim * 100 / ep[0].speed, ep);
     let mut last: Option<Epoch04> = None;
     while let Some(k) = cur {
@@ -176,11 +186,12 @@ pub fn psola04(tail: &mut Tail04, src: &[i16], ep: &[Epoch04], has_next: bool, r
         if lim < (l - pl) + op {
             l = (pl - op) + lim;
         }
-        let mut grain: Vec<i16> = Vec::with_capacity(total.max(0) as usize);
+        sc.grain.clear();
+        sc.grain.reserve(total.max(0) as usize);
         for i in 0..total.max(0) {
             let w = if i < pl { hann((i + 1) * HANN_LAST / (pl * 2 + 1)) } else { hann((pr - pl + 1 + i) * HANN_LAST / (pr * 2 + 1)) };
             let v = w as f64 * s(e.pos + i);
-            grain.push(if 32767.0 <= v || v <= -32768.0 {
+            sc.grain.push(if 32767.0 <= v || v <= -32768.0 {
                 if v < 32767.0 { -32767 } else { 32766 }
             } else {
                 v as i32 as i16
@@ -190,63 +201,85 @@ pub fn psola04(tail: &mut Tail04, src: &[i16], ep: &[Epoch04], has_next: bool, r
         let d = l - pl;
         if d < 0 {
             if op != 0 {
+                let end = (start + total).max(0) as usize;
+                if sc.dst.len() < end {
+                    sc.dst.resize(end, 0);
+                }
                 for t in 0..total {
                     let q = start + t;
                     if q >= 0 {
-                        let g = grain[t as usize];
-                        out.put(q, if q < lim { sat(out.at(q) as i32 + g as i32) } else { g });
+                        let g = sc.grain[t as usize];
+                        sc.dst[q as usize] = if q < lim { sat(sc.dst[q as usize] as i32 + g as i32) } else { g };
                     }
                 }
                 op += l;
                 lim = start + total;
             } else if tl0 == 0 {
-                for t in 0..total {
-                    out.put(t, grain[t as usize]);
+                let end = total.max(0) as usize;
+                if sc.dst.len() < end {
+                    sc.dst.resize(end, 0);
                 }
+                sc.dst[..end].copy_from_slice(&sc.grain[..end]);
                 op = pl;
                 lim = total;
             } else {
                 let n = d + total;
+                let end = n.max(0) as usize;
+                if sc.dst.len() < end {
+                    sc.dst.resize(end, 0);
+                }
                 for t in 0..n {
-                    let g = grain[(t - d) as usize];
-                    out.put(t, if t < tail.len { sat(tail.samples.get(t as usize).copied().unwrap_or(0) as i32 + g as i32) } else { g });
+                    let g = sc.grain[(t - d) as usize];
+                    sc.dst[t as usize] = if t < tail.len {
+                        sat(tail.samples.get(t as usize).copied().unwrap_or(0) as i32 + g as i32)
+                    } else {
+                        g
+                    };
                 }
                 op = l;
                 lim = n;
             }
         } else {
+            let end = (start + total).max(0) as usize;
+            if sc.dst.len() < end {
+                sc.dst.resize(end, 0);
+            }
             if op == 0 {
                 if tl0 == 0 {
                     for t in 0..d {
-                        out.put(t, 0);
+                        sc.dst[t as usize] = 0;
                     }
                     for t in 0..total {
-                        out.put(d + t, grain[t as usize]);
+                        sc.dst[(d + t) as usize] = sc.grain[t as usize];
                     }
                 } else if tail.len < d {
                     for t in 0..tail.len {
-                        out.put(t, tail.samples.get(t as usize).copied().unwrap_or(0));
+                        sc.dst[t as usize] = tail.samples.get(t as usize).copied().unwrap_or(0);
                     }
                     for t in tail.len..d {
-                        out.put(t, 0);
+                        sc.dst[t as usize] = 0;
                     }
                     for t in 0..total {
-                        out.put(d + t, grain[t as usize]);
+                        sc.dst[(d + t) as usize] = sc.grain[t as usize];
                     }
                 } else {
                     for t in 0..d {
-                        out.put(t, tail.samples.get(t as usize).copied().unwrap_or(0));
+                        sc.dst[t as usize] = tail.samples.get(t as usize).copied().unwrap_or(0);
                     }
                     for t in 0..total {
-                        let g = grain[t as usize];
-                        out.put(start + t, if t < tail.len - d { sat(tail.samples.get((d + t) as usize).copied().unwrap_or(0) as i32 + g as i32) } else { g });
+                        let g = sc.grain[t as usize];
+                        sc.dst[(start + t) as usize] = if t < tail.len - d {
+                            sat(tail.samples.get((d + t) as usize).copied().unwrap_or(0) as i32 + g as i32)
+                        } else {
+                            g
+                        };
                     }
                 }
             } else {
                 for t in 0..total {
                     let q = start + t;
-                    let g = grain[t as usize];
-                    out.put(q, if q < lim { sat(out.at(q) as i32 + g as i32) } else { g });
+                    let g = sc.grain[t as usize];
+                    sc.dst[q as usize] = if q < lim { sat(sc.dst[q as usize] as i32 + g as i32) } else { g };
                 }
             }
             op += l;
@@ -260,13 +293,27 @@ pub fn psola04(tail: &mut Tail04, src: &[i16], ep: &[Epoch04], has_next: bool, r
     let e = last.unwrap();
     tail.len = e.pr;
     if has_next {
-        tail.samples = (0..e.pr.max(0)).map(|i| out.at(lim - e.pr + i)).collect();
-        region.extend((0..op).map(|i| out.at(i)));
+        tail.samples.clear();
+        for i in 0..e.pr.max(0) {
+            tail.samples.push(at_dst(&sc.dst, lim - e.pr + i));
+        }
+        for i in 0..op {
+            region.push(at_dst(&sc.dst, i));
+        }
         op
     } else {
-        region.extend((0..lim).map(|i| out.at(i)));
+        for i in 0..lim {
+            region.push(at_dst(&sc.dst, i));
+        }
         lim
     }
+}
+
+/// `FUN_100211b0`: pitch-synchronous overlap-add of Hann-windowed grains of `pl + pr` samples. Returns the
+/// number of samples committed to the output (`op` while a tail is kept for the next record, else `lim`).
+pub fn psola04(tail: &mut Tail04, src: &[i16], ep: &[Epoch04], has_next: bool, region: &mut Vec<i16>) -> i32 {
+    let mut sc = PsolaScratch04::default();
+    psola04_with(tail, src, ep, has_next, region, &mut sc)
 }
 
 /// One generated record, for the chunker.
@@ -282,14 +329,14 @@ pub struct PhraseInput04<'a> {
     pub uids: &'a [u32],
 }
 
-/// `wav_GeneratePhrase` for one phrase: appends the PCM of every record to `out`. `win` is the request's
-/// persistent decode window.
-pub fn generate_phrase04(
+/// `wav_GeneratePhrase` for one phrase reusing `sc` across calls.
+pub fn generate_phrase04_with(
     win: &mut DecodeWindow,
     bank: &Bank,
     input: &PhraseInput04,
     out: &mut Vec<i16>,
     mut trace: Option<&mut Vec<RecTrace04>>,
+    sc: &mut PhraseScratch04,
 ) -> io::Result<()> {
     let mut tail = Tail04::default();
     let n = input.records.len();
@@ -299,25 +346,37 @@ pub fn generate_phrase04(
             tr.push(RecTrace04 { start: out.len(), silence: rec.typ == TYPE_SILENCE });
         }
         if rec.typ == TYPE_SILENCE {
-            out.extend(std::iter::repeat(0i16).take(silence_samples(rec).max(0) as usize));
+            out.resize(out.len() + silence_samples(rec).max(0) as usize, 0);
             tail.len = 0;
             continue;
         }
         debug_assert_eq!(rec.typ, TYPE_UNIT);
         let uid = input.uids[i];
-        let src = win.decode(bank, uid, rec)?;
         let has_next = i + 1 < n && input.records[i + 1].typ != TYPE_SILENCE;
-        let mut region = Vec::new();
         if rec.pitch == 100 && rec.dur == 100 {
-            ola_unmodified04(&mut tail, &src, rec, has_next, &mut region);
+            let src = win.decode_slice(bank, uid, rec)?;
+            ola_unmodified04(&mut tail, src, rec, has_next, out);
         } else {
-            let pm: Vec<i16> = crate::wave::read_pitch_marks(bank, uid, rec)?;
-            let ep = build_epochs04(&pm, rec);
-            psola04(&mut tail, &src, &ep, has_next, &mut region);
+            crate::wave::read_pitch_marks_into(bank, uid, rec, &mut sc.raw_upm, &mut sc.pm)?;
+            let src = win.decode_slice(bank, uid, rec)?;
+            let ep = build_epochs04(&sc.pm, rec);
+            psola04_with(&mut tail, src, &ep, has_next, out, &mut sc.psola);
         }
-        out.extend(region);
     }
     Ok(())
+}
+
+/// `wav_GeneratePhrase` for one phrase: appends the PCM of every record to `out`. `win` is the request's
+/// persistent decode window.
+pub fn generate_phrase04(
+    win: &mut DecodeWindow,
+    bank: &Bank,
+    input: &PhraseInput04,
+    out: &mut Vec<i16>,
+    trace: Option<&mut Vec<RecTrace04>>,
+) -> io::Result<()> {
+    let mut sc = PhraseScratch04::default();
+    generate_phrase04_with(win, bank, input, out, trace, &mut sc)
 }
 
 /// One selected unit of a word (6-byte target list entry at word `+0xec`, 0x14-byte unit entry at `+0xe8`).
