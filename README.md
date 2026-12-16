@@ -131,6 +131,26 @@ On a device, pass `--data` (or set `VTPAUL_DATA`) and `-o`: the default folders 
 
 `gui/build_targets.ps1` builds every GUI installer into `gui/dist/`: Windows locally, Linux in Docker (x64 on Docker Desktop, arm64 on a Pi over ssh), macOS by running `gui/build_macos.sh` on the Mac over ssh. `-Only <target>` builds one. The GUI cannot be cross-built: each platform links its own webview. For a development build, `cd gui && cargo build`; a debug build also looks for voices in `../all_voices`.
 
+## Changes from the animeshahilya fork
+
+What [animeshahilya/vtns-rs](https://github.com/animeshahilya/vtns-rs) adds to the original [wagwan-piffting-blud/vtns-rs](https://github.com/wagwan-piffting-blud/vtns-rs), starting from commit `324ce54` (December 2026, [pull request 8](https://github.com/wagwan-piffting-blud/vtns-rs/pull/8)):
+
+- **One more voice bank.** The March 2009 Julie loads and speaks. The original stopped with an error because the install has no `tppdict_eng` dictionary.
+- **Android.** The build steps are documented [above](#builds), and `vtpaul bench` and `bench-text` report peak memory on Android too.
+- **Faster loading and speech, less memory**, for the English voices. Voice tables are built and searched more cheaply, audio decoding is faster, and working memory is reused from one request to the next and reset before each.
+- **Smaller Linux and Android binaries**: release builds leave out debug symbols.
+- **Documentation**: the March 2009 Julie bank, the files of the 2004 engine, and corrections to the dictionary file names and the engine detection steps.
+
+Speed on the 2004 Paul, `vtpaul bench-text` with 3,344 texts on one Windows x64 PC, median of five runs:
+
+| | Original | Fork |
+|---|---|---|
+| Voice load | 0.095 s | 0.034 s |
+| Speaking all the texts | 11.96 s | 7.66 s |
+| Peak memory | 45.6 MB | 32.4 MB |
+
+The audio is meant to stay the same. 3,344 texts in three settings gave identical output before and after the speed work for the 2014 Julie, the 2004 Paul and the March 2009 Julie; the other voices were not available to check. Details: [`reveng/EXPERIMENTS.md`](reveng/EXPERIMENTS.md#speed-and-memory-2026-12-16).
+
 ## How it works
 
 [`reveng/README.md`](reveng/README.md) describes the engine stage by stage (text front end, linguistic analysis, prosody, unit selection, waveform generation) and how each stage is verified against the original DLLs.
