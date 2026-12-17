@@ -131,7 +131,7 @@ fn open_engine(data_root: &str) -> Engine {
 /// Windows 7, so no extra `psapi.lib` link is needed) through a hand-written
 /// FFI declaration of just the fields this reads.
 fn peak_rss_kb() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
         for line in status.lines() {
@@ -171,7 +171,7 @@ fn peak_rss_kb() -> Option<u64> {
         }
         Some((counters.peak_working_set_size / 1024) as u64)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows")))]
     {
         None
     }

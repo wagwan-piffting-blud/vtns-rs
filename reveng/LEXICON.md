@@ -340,7 +340,7 @@ variants; `S` special or spelled (printed by `FUN_10018020` from the WA source b
 | 2014 English | everything above; trees are `.tree3` |
 | Violeta 2013 | separate Spanish lexicon and LTS, [VIOLETA.md](VIOLETA.md) |
 | Julie09 | same formats; `Lexicon`, `atmt.tree3` (u32 count + 27 tree3), `engbi/poly/sbd.tree3` load unchanged |
-| Paul09 | every tree is `.tree2` (`dict-eng\{atmt,engbi,poly,sbd}.tree2`); `Lexicon::open_era` loads `atmt`, `engbi` and `poly` and `Fe::load_era` loads `sbd`, all through `src/tree2.rs`, which converts tree2 into `tree3::Tree` |
+| Paul09 | every tree is `.tree2` (`dict-eng\{atmt,engbi,poly,sbd}.tree2`); `Lexicon::open_era` loads `atmt`, `engbi` and `poly` and `Fe::load_era` loads `sbd`, all through `src/tree2.rs`, which converts tree2 into `tree3::Tree`. A missing TPP dictionary counts as empty, for the March 2009 Julie bank ([OLD_PAUL.md](OLD_PAUL.md#the-march-2009-julie-bank)) |
 | Violeta09 | lexicon/LTS pass `FUN_1001f3d0` is much shorter than 2014's (8 of 188 LTS words differ); [VIOLETA.md](VIOLETA.md) |
 
 tree2 (`src/tree2.rs`, from Paul09 `FUN_10001850`/`FUN_10001650` scalar, `FUN_10001d10`/`FUN_10001ac0` vector,
@@ -382,3 +382,4 @@ The reference reader, verification host and TSV dumps (decoded lexicon 228,591 r
 - 2026-09: hash, key encoding, payload formats decoded; all keys verified against the engine's own lookup.
 - 2026-09: `exceptdict`, `.txt2`, codebook and POS fit decoded; TPP field extraction cross-checked.
 - 2026-10-05: Paul09 `.tree2` formats parsed (`tests/tree2_parse.rs`); Julie09 lexicon loads with the 2014 reader.
+- 2026-12-16: a missing `tppdict_eng` is allowed for `Paul09`.

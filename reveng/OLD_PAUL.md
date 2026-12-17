@@ -29,19 +29,22 @@ repository.
 - Paul09 bank sizes against 2014 Paul: gen 272,026 vs 440,124 units, num 3,385 vs 24,508, etc 5,172 vs 115,723,
   alp 119 vs 119; `merged-gen.dat` 210 MB vs 347 MB. `cepdist.tbl` and `dblist.idx` are identical. Julie09 bank:
   293,925 units (2014 Julie 304,795). A third Julie bank (671,379 gen units, `(26183826 - 45) / 39`) is the one
-  from vtns-rs issue #3; it has no reference output here.
+  from vtns-rs issue #3; see [The March 2009 Julie bank](#the-march-2009-julie-bank).
 - Paul09 lexicon: `engttsdict_emb`, `hashcont/hashidx/hashparams_emb`, `exceptdict`, `chc_sort.txt2`,
   `streeta_sort.txt2` differ from 2014 (slightly smaller); `tppdict_eng`, the `*_tpp` hashes and the other
   `*_sort.txt2` are identical. The 2009 `userdict_eng.csv` has 361 bytes of entries.
 
 ## How the port picks a build
 
-`Era::{V2014, Paul09, Julie09, Violeta09}` in `src/era.rs`; `Era::detect(bank, m16, lang)`:
+`Era::{V2014, Paul09, Julie09, Violeta09, Paul04}` in `src/era.rs`; `Era::detect(bank, m16, lang)`:
 
 1. Index header `ver.2013` gives `V2014`.
-2. Spanish gives `Violeta09`.
-3. English with `ver.2009`: `ttsdata\tree` present and `ttsdata\tree3` absent gives `Paul09`, otherwise `Julie09`.
-4. Any other English version is an error.
+2. English with `ver.2004` gives `Paul04`.
+3. Spanish gives `Violeta09`.
+4. English with `ver.2009`: `ttsdata\tree` present and `ttsdata\tree3` absent gives `Paul09`, otherwise `Julie09`.
+5. Any other English version is an error.
+
+The era names the engine build, not the speaker: a Julie bank with `.tree2` trees runs as `Paul09`.
 
 `Engine::open_voice` (English) and `EngineSpa::open` (Spanish) carry the era. The CLI (`--voice paul|julie|violeta
 --data <install>`) falls back to `data-julie`, the 2009 Julie directory name. Per-era state:
@@ -57,6 +60,20 @@ repository.
 
 Table generators (not in the repository): `tools\gen_unitsel_tables_09.py` (regenerates byte-identical),
 `gen_era_tables.py` with `era_spec_<build>.py` (from Frida `.rdata`/`.data` snapshots), `gen_ling09.py`.
+
+### The March 2009 Julie bank
+
+The bank of vtns-rs issue #3: `ver.2009`, 728,692 units (gen 671,379, alp 1,742, etc 45,245, exp 10,326), trees under
+`ttsdata\tree`, so `Era::detect` gives `Paul09`. The voice id is `julie-2009`, the same as Julie09's.
+
+- Its `dict-eng` has no `tppdict_eng` and no `hash*_eng_tpp`. For `Paul09` only, `Lexicon::open_era` and
+  `Fe::load_era` take a missing TPP dictionary as an empty one (`HashDict::default()`); in every other era it is an
+  error.
+- With an empty TPP dictionary, the lookups that need it never match: the `F`/`G` word classes
+  (`ling::funcwords`) and the city gate of the address normalizer (`norm_address_city`).
+- The install has `city1_sort.txt2`..`city5_sort.txt2` and `dic.pos.txt2` instead. The port does not read them.
+- There is no DLL or reference output for this bank here, so nothing about its output is verified against the original
+  engine.
 
 ## Unit index (`unit-*.idx`) and primary record
 
@@ -244,7 +261,8 @@ Harness: `harness\vtfmt_old.c` (`build_vtfmt_old.bat`, env-driven DLL/root/speak
 - Spanish lip-sync log (2014 and 2009): library only, the CLI does not expose it; the 2014 Violeta port never
   had a lip-sync or formats test either.
 - `.his` selection history in 2009: no capture, untested.
-- vtns-rs issue #3's own bank (671,379 units) is a third Julie build with no reference output here.
+- The March 2009 Julie bank (issue #3) speaks, but has no reference output here, and its city and part-of-speech
+  lists are not read ([above](#the-march-2009-julie-bank)).
 - `clamp_channel` is implemented per build but not yet called by the engine.
 - String constants in 2014-addressed text modules that no corpus exercises may still differ from 2009.
 
@@ -314,3 +332,4 @@ Open items: the say-as dispatcher `FUN_10043bb0` and its ten handlers are not po
   and waveform ported bit-exact from captures.
 - 2026-10-16: 2004 linguistic front end, then the text front end (recognizer chain) ported; raw text to PCM
   2909/2909; CLI wired.
+- 2026-12-16: the March 2009 Julie bank loads (missing TPP dictionary allowed for `Paul09`).

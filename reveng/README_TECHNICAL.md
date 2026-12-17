@@ -129,8 +129,8 @@ the `dblist.idx` file name without `.idx` (e.g. `unit-gen.his`).
 | `hashparams_emb` | 132,132 | Perfect-hash parameters, main lexicon |
 | `hashidx_emb` | 914,368 | `u32 maxrec` + `u32 offset[228,591]` into `engttsdict_emb` |
 | `engttsdict_emb` | | Main lexicon payloads (morph candidates) |
-| `hashparams_tpp`, `hashidx_tpp`, `tppdict_emb` | | TPP dictionary, same scheme |
-| `exceptdict` | 2,891 entries | Hyphenated/foreign multi-part pronunciations |
+| `hashparams_eng_tpp`, `hashidx_eng_tpp`, `hashcont_eng_tpp`, `tppdict_eng` | | TPP dictionary, same scheme ([LEXICON.md](LEXICON.md)) |
+| `exceptdict` | 2,891 | Hyphenated/foreign multi-part pronunciations |
 | `*.txt2` (9 files) | | +10-shifted sorted `key\|value` tables |
 
 **Slot** (`dict_PerfectHashSlot`, 0x10012030): `h[0..7] = seed`; `dict_JenkinsChecksum` (0x10010c90,

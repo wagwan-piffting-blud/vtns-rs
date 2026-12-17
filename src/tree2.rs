@@ -100,9 +100,9 @@ pub fn parse(b: &[u8], vector: bool) -> Option<(Tree, usize)> {
     }
     let mut nodes = Vec::with_capacity(n_int);
     let mut values = Vec::with_capacity(n_leaf * dim);
-    for r in &ps.nodes {
+    for r in ps.nodes.into_iter() {
         match r.kids {
-            Some((y, n)) => nodes.push(Node { feat: r.feat, kind: r.kind, thresh: r.thresh, set: r.set.clone(), yes: idx[y], no: idx[n] }),
+            Some((y, n)) => nodes.push(Node { feat: r.feat, kind: r.kind, thresh: r.thresh, set: r.set, yes: idx[y], no: idx[n] }),
             None if vector => {
                 for k in 0..dim {
                     values.push(ps.buf.get(r.val_off + k).copied().unwrap_or(0));

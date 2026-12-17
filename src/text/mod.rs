@@ -96,7 +96,11 @@ impl Fe {
             streeta: txt2::List::load(&d.join("streeta_sort.txt2"), b'M')?,
             streetf: txt2::List::load(&d.join("streetf_sort.txt2"), b'L')?,
             citya: txt2::List::load(&d.join("citya_sort.txt2"), b'M')?,
-            tpp: crate::lexicon::HashDict::open(&d, "eng_tpp", "tppdict_eng")?,
+            tpp: match crate::lexicon::HashDict::open(&d, "eng_tpp", "tppdict_eng") {
+                Ok(h) => h,
+                Err(e) if era == Era::Paul09 && e.kind() == io::ErrorKind::NotFound => crate::lexicon::HashDict::default(),
+                Err(e) => return Err(e),
+            },
             emb: crate::lexicon::HashDict::open(&d, "emb", "engttsdict_emb")?,
             x64: false,
             era,

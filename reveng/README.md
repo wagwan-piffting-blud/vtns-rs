@@ -68,7 +68,9 @@ Durations never reach the waveform directly; they only feed the target cost.
 | Violeta09 | `vt_spa_violeta16.dll` (Dec 2009) | `ver.2005` header, tree3 | `Era::Violeta09` |
 | Paul04 | `vt_eng.dll` (2005-03-31) | `ver.2004`, `.tree2` | `Era::Paul04` |
 
-`Era::detect` (`src/era.rs`) picks the build from the bank header and tree layout. x64 differs from x86
+`Era::detect` (`src/era.rs`) picks the build from the bank header and tree layout. The March 2009 Julie bank
+(`ver.2009`, `.tree2`) therefore runs as `Era::Paul09`; it has no reference DLL here
+([OLD_PAUL.md](OLD_PAUL.md#the-march-2009-julie-bank)). x64 differs from x86
 only in single-precision float evaluation in unit selection (see [UNITSEL.md](UNITSEL.md)). The 2009
 builds differ in index layout (5-byte labels), word-record layouts, text and linguistic rules, selector
 and wave details; each stage doc has a "2009 builds" section. Paul04 has its own text front end, unit
@@ -87,19 +89,27 @@ Every stage is bit-exact against the real engine on its capture corpus. End to e
 | Violeta09 (`speak_old_parity`) | 1366/1366 (2026-10-05) |
 | Paul04 (`e2e_text_paul04_parity`) | 2909/2909 (2026-10-16) |
 
-Open, not blocking: Spanish lip-sync log; `.his` selection history on 2009 engines (no capture).
+The dates are those of the last full run against the captures. The 2026-12-16 speed changes were checked by comparing
+output before and after instead ([EXPERIMENTS.md](EXPERIMENTS.md#speed-and-memory-2026-12-16)).
+
+Open, not blocking: Spanish lip-sync log; `.his` selection history on 2009 engines (no capture); no reference output
+for the March 2009 Julie bank.
 
 ## Repository layout
 
 | Path | Content |
 |---|---|
-| `src/text/`, `src/text_spa/` | Text front ends |
-| `src/ling/`, `src/ling_spa/`, `src/lexicon.rs` | Linguistic front ends, lexicon |
+| `src/text/`, `src/text_spa/`, `src/text04/` | Text front ends (English, Spanish, 2004) |
+| `src/ling/`, `src/ling_spa/`, `src/ling04/`, `src/lexicon.rs` | Linguistic front ends, lexicon |
 | `src/prosody.rs`, `src/prosody_spa.rs`, `src/tree2.rs`, `src/tree3.rs` | Prosody, CART trees |
-| `src/unitsel.rs`, `src/unitsel09.rs`, `src/classes.rs` | Unit selection |
-| `src/wave.rs`, `src/formats.rs` | Waveform, output formats |
+| `src/unitsel.rs`, `src/unitsel09.rs`, `src/unitsel04.rs`, `src/classes.rs` | Unit selection |
+| `src/wave.rs`, `src/wave04.rs`, `src/formats.rs` | Waveform, output formats |
 | `src/bank.rs`, `src/shorten.rs`, `src/era.rs` | Unit bank, Shorten, build detection |
-| `src/engine.rs`, `src/engine09.rs`, `src/engine_spa.rs` | End-to-end wiring, `vtpaul speak` CLI |
+| `src/engine.rs`, `src/engine09.rs`, `src/engine04.rs`, `src/engine_spa.rs` | End-to-end wiring |
+| `src/bin/vtpaul.rs` | Command line, developer commands (`vtpaul dev-help`) |
+| `src/install.rs`, `src/voices.rs`, `src/ttsvoice.rs` | Default data folders, voice discovery, `--ttsvoice` |
+| `gui/` | The VTNS desktop app |
+| `ttsbuild/` | Submodule: build scripts, updater and system-voice front ends shared by every engine |
 | `tests/*_parity.rs` | Parity suites, one or more per stage and build |
 
 The Frida capture harness, table generators, corpus generators and Ghidra dumps are not in this

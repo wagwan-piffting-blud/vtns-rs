@@ -164,7 +164,7 @@ pub fn class_key09(t: &Tab09, l: &[u8; 5]) -> [u8; 7] {
 
 /// The half-phone key of a 7-byte class key (julie09 `FUN_100168c0`: 9 bytes; viol09
 /// `FUN_10019060`: 8 bytes); `mode` 1 = left half, 2 = right half.
-pub fn half_key09(t: &Tab09, k: &[u8; 7], mode: u8) -> Vec<u8> {
+pub fn half_key09(t: &Tab09, k: &[u8; 7], mode: u8) -> [u8; 11] {
     if t.viol {
         let b = k[3] % 10;
         let b_hi = if b < 3 { 0 } else { b };
@@ -172,7 +172,7 @@ pub fn half_key09(t: &Tab09, k: &[u8; 7], mode: u8) -> Vec<u8> {
         let d = k[4] % 10;
         let d_hi = if d < 3 { 0 } else { d };
         return if mode == 1 {
-            vec![
+            [
                 0,
                 k[1],
                 t.b(t.hk1_cls, k[0]),
@@ -181,20 +181,23 @@ pub fn half_key09(t: &Tab09, k: &[u8; 7], mode: u8) -> Vec<u8> {
                 c.wrapping_mul(10).wrapping_add(d_hi),
                 d,
                 t.b(t.hk_c, k[2]),
+                0,
+                0,
+                0,
             ]
         } else {
-            vec![1, k[1], t.b(t.hk2_cls, k[2]), b, k[2], d, c, t.b(t.hk_c, k[0])]
+            [1, k[1], t.b(t.hk2_cls, k[2]), b, k[2], d, c, t.b(t.hk_c, k[0]), 0, 0, 0]
         };
     }
     if mode == 1 {
         let mut b2 = if k[3] < 2 { 0 } else { k[3].wrapping_mul(10) };
         b2 = b2.wrapping_add(t.b(t.voiced, k[0]));
-        vec![0, k[1], b2, t.b(t.hk1_cls, k[0]), k[0], k[3], k[5], k[4], k[6]]
+        [0, k[1], b2, t.b(t.hk1_cls, k[0]), k[0], k[3], k[5], k[4], k[6], 0, 0]
     } else {
         let mut b2 = if k[4] < 2 { 0 } else { k[4].wrapping_mul(10) };
         b2 = b2.wrapping_add(t.b(t.voiced, k[2]));
         let b7 = (t.b(t.voiced, k[1]) == 0 && k[3] != 0) as u8;
-        vec![1, k[1], b2, t.b(t.hk2_cls, k[2]), k[2], k[4], k[6], b7, k[5]]
+        [1, k[1], b2, t.b(t.hk2_cls, k[2]), k[2], k[4], k[6], b7, k[5], 0, 0]
     }
 }
 
@@ -304,10 +307,13 @@ pub fn half_key_spa(k: &[u8; 5], mode: u8) -> [u8; 11] {
     }
 }
 
-pub fn half_key_lang(k: &[u8; 5], mode: u8, lang: Lang) -> Vec<u8> {
+pub fn half_key_lang(k: &[u8; 5], mode: u8, lang: Lang) -> [u8; 11] {
     match lang {
-        Lang::Eng => half_key(k, mode).to_vec(),
-        Lang::Spa => half_key_spa(k, mode).to_vec(),
+        Lang::Eng => {
+            let h = half_key(k, mode);
+            [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], 0]
+        }
+        Lang::Spa => half_key_spa(k, mode),
     }
 }
 
@@ -331,6 +337,7 @@ pub fn cmp_prefix(a: &[u8], b: &[u8], n: usize) -> i32 {
     0
 }
 
+#[derive(Default)]
 pub struct Classes {
     pub lang: Lang,
     pub key: Vec<[u8; 5]>,
@@ -342,10 +349,40 @@ pub struct Classes {
     pub class_of: Vec<u32>,
     /// Class indices ordered by the left (0) and right (1) half-phone keys.
     pub half_order: [Vec<u32>; 2],
-    /// 10 bytes/key for English, 11 for Violeta (`half_key_len`).
-    pub half_keys: [Vec<Vec<u8>>; 2],
+    /// 10 bytes/key for English, 11 for Violeta, 8 or 9 for 2009 (`half_key_len`), inline-padded.
+    pub half_keys: [Vec<[u8; 11]>; 2],
     /// 2009 builds only: the 7-byte class keys (`key` stays empty there).
     pub key7: Vec<[u8; 7]>,
+}
+
+fn build_half_orders<F>(n_cls: usize, mut make: F) -> ([Vec<u32>; 2], [Vec<[u8; 11]>; 2])
+where
+    F: FnMut(usize, usize) -> [u8; 11],
+{
+    let mut orders = [Vec::new(), Vec::new()];
+    let mut keys = [Vec::new(), Vec::new()];
+    let mut packed = Vec::with_capacity(n_cls);
+    for m in 0..2 {
+        packed.clear();
+        for i in 0..n_cls {
+            let h = make(m, i);
+            packed.push(
+                u128::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], 0, 0, 0, 0, 0])
+                    | (i as u128),
+            );
+        }
+        nr_heapsort2_packed(&mut packed);
+        let mut ord = Vec::with_capacity(n_cls);
+        let mut ks = Vec::with_capacity(n_cls);
+        for &p in &packed {
+            let b = p.to_be_bytes();
+            ord.push(p as u32);
+            ks.push([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10]]);
+        }
+        orders[m] = ord;
+        keys[m] = ks;
+    }
+    (orders, keys)
 }
 
 impl Classes {
@@ -360,114 +397,139 @@ impl Classes {
     pub fn build_era(bank: &Bank, era: Era) -> Classes {
         let t = Tab09::for_era(era).expect("2009 selection tables for this build");
         let n = bank.len();
-        let keys: Vec<[u8; 7]> = bank.label5.iter().map(|l| class_key09(&t, l)).collect();
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        order.sort_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]).then(a.cmp(&b)));
-        let mut cls = Classes {
+        let mut counts = [0usize; 256];
+        for l in &bank.label5 {
+            let k0 = class_key09(&t, l)[0];
+            counts[k0 as usize] += 1;
+        }
+        let mut offsets = [0usize; 256];
+        let mut acc = 0usize;
+        for b in 0..256 {
+            offsets[b] = acc;
+            acc += counts[b];
+        }
+        let mut write = offsets;
+        let mut packed = vec![0u128; n];
+        for (u, l) in bank.label5.iter().enumerate() {
+            let k = class_key09(&t, l);
+            let b = k[0] as usize;
+            let hi = u64::from_be_bytes([0, k[0], k[1], k[2], k[3], k[4], k[5], k[6]]);
+            packed[write[b]] = ((hi as u128) << 32) | (u as u128);
+            write[b] += 1;
+        }
+        let est = n / 3;
+        let mut order = Vec::with_capacity(n);
+        let mut key7: Vec<[u8; 7]> = Vec::with_capacity(est);
+        let mut count = Vec::with_capacity(est);
+        let mut start = Vec::with_capacity(est);
+        let mut class_of = vec![0u32; n];
+        let mut prev_k: Option<[u8; 7]> = None;
+        let mut cur_cls = 0u32;
+        for b in 0..256 {
+            let s = offsets[b];
+            let e = write[b];
+            if s == e {
+                continue;
+            }
+            let slice = &mut packed[s..e];
+            slice.sort_unstable();
+            for (li, &p) in slice.iter().enumerate() {
+                let u = p as u32;
+                let kb = ((p >> 32) as u64).to_be_bytes();
+                let k = [kb[1], kb[2], kb[3], kb[4], kb[5], kb[6], kb[7]];
+                if prev_k != Some(k) {
+                    cur_cls = key7.len() as u32;
+                    key7.push(k);
+                    count.push(1);
+                    start.push((s + li) as u32);
+                    prev_k = Some(k);
+                } else {
+                    *count.last_mut().unwrap() += 1;
+                }
+                order.push(u);
+                class_of[u as usize] = cur_cls;
+            }
+        }
+        drop(packed);
+        let (half_order, half_keys) = build_half_orders(key7.len(), |m, i| half_key09(&t, &key7[i], m as u8 + 1));
+        Classes {
             lang: Lang::Eng,
             key: Vec::new(),
-            count: Vec::new(),
-            start: Vec::new(),
-            units: order.clone(),
-            class_of: vec![0; n],
-            half_order: [Vec::new(), Vec::new()],
-            half_keys: [Vec::new(), Vec::new()],
-            key7: Vec::new(),
-        };
-        for (i, &u) in order.iter().enumerate() {
-            let k = keys[u as usize];
-            if cls.key7.last() != Some(&k) {
-                cls.key7.push(k);
-                cls.count.push(0);
-                cls.start.push(i as u32);
-            }
-            let c = cls.key7.len() - 1;
-            *cls.count.last_mut().unwrap() += 1;
-            cls.class_of[u as usize] = c as u32;
+            count,
+            start,
+            units: order,
+            class_of,
+            half_order,
+            half_keys,
+            key7,
         }
-        for m in 0..2 {
-            let hk: Vec<Vec<u8>> = cls.key7.iter().map(|k| half_key09(&t, k, m as u8 + 1)).collect();
-            let mut idx: Vec<u32> = (0..cls.key7.len() as u32).collect();
-            let mut ra: Vec<usize> = (0..hk.len()).collect();
-            nr_heapsort2(&mut ra, &mut idx, |a, b| cmp_prefix(&hk[a], &hk[b], t.hk_len()));
-            cls.half_keys[m] = ra.iter().map(|&i| hk[i].clone()).collect();
-            cls.half_order[m] = idx;
-        }
-        cls
     }
 
     /// `FUN_1001ab30` (julie09): the contiguous run of classes whose 7-byte key matches `k` in its
     /// first `n` bytes. Returns `(first, count)`.
     pub fn find_class_range7(&self, k: &[u8; 7], n: usize) -> (u32, u32) {
-        let len = self.key7.len() as i32;
-        let (mut lo, mut hi) = (0i32, len - 1);
-        if hi < 0 {
+        let len = self.key7.len();
+        if len == 0 {
             return (0, 0);
         }
-        let mid = loop {
-            let mid = (lo + hi) / 2;
-            let c = cmp_prefix(k, &self.key7[mid as usize], n);
-            if c == 0 {
-                break mid;
-            }
-            if c < 0 {
-                hi = mid - 1;
-            } else {
-                lo = mid + 1;
-            }
-            if hi < lo {
-                return (0, 0);
-            }
-        };
-        let mut first = mid;
-        while first > 0 && cmp_prefix(k, &self.key7[first as usize - 1], n) == 0 {
-            first -= 1;
+        let target = &k[..n];
+        let first = self.key7.partition_point(|x| &x[..n] < target);
+        if first >= len || &self.key7[first][..n] != target {
+            return (0, 0);
         }
-        let mut last = mid;
-        while last < len - 1 && cmp_prefix(k, &self.key7[last as usize + 1], n) == 0 {
-            last += 1;
-        }
-        (first as u32, (last - first + 1) as u32)
+        let cnt = self.key7[first..].partition_point(|x| &x[..n] <= target);
+        (first as u32, cnt as u32)
     }
 
     pub fn build_lang(bank: &Bank, lang: Lang) -> Classes {
         let n = bank.len();
-        let keys: Vec<[u8; 5]> = bank.label.iter().map(|l| class_key_lang(l, lang)).collect();
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        order.sort_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]).then(a.cmp(&b)));
-        let mut cls = Classes {
-            lang,
-            key: Vec::new(),
-            count: Vec::new(),
-            start: Vec::new(),
-            units: order.clone(),
-            class_of: vec![0; n],
-            half_order: [Vec::new(), Vec::new()],
-            half_keys: [Vec::new(), Vec::new()],
-            key7: Vec::new(),
-        };
-        for (i, &u) in order.iter().enumerate() {
-            let k = keys[u as usize];
-            if cls.key.last() != Some(&k) {
-                cls.key.push(k);
-                cls.count.push(0);
-                cls.start.push(i as u32);
+        let mut packed: Vec<u128> = bank
+            .label
+            .iter()
+            .enumerate()
+            .map(|(u, l)| {
+                let k = class_key_lang(l, lang);
+                let hi = u64::from_be_bytes([0, 0, 0, k[0], k[1], k[2], k[3], k[4]]);
+                ((hi as u128) << 32) | (u as u128)
+            })
+            .collect();
+        packed.sort_unstable();
+        let order: Vec<u32> = packed.iter().map(|&p| p as u32).collect();
+        let mut key: Vec<[u8; 5]> = Vec::with_capacity(n / 3);
+        let mut count = Vec::with_capacity(n / 3);
+        let mut start = Vec::with_capacity(n / 3);
+        let mut class_of = vec![0u32; n];
+        let mut prev_k: Option<[u8; 5]> = None;
+        let mut cur_cls = 0u32;
+        for (i, &p) in packed.iter().enumerate() {
+            let u = p as u32;
+            let kb = ((p >> 32) as u64).to_be_bytes();
+            let k = [kb[3], kb[4], kb[5], kb[6], kb[7]];
+            if prev_k != Some(k) {
+                cur_cls = key.len() as u32;
+                key.push(k);
+                count.push(1);
+                start.push(i as u32);
+                prev_k = Some(k);
+            } else {
+                // The engine counts in a u16; no Paul class comes close to wrapping.
+                *count.last_mut().unwrap() += 1;
             }
-            let c = cls.key.len() - 1;
-            // The engine counts in a u16; no Paul class comes close to wrapping.
-            *cls.count.last_mut().unwrap() += 1;
-            cls.class_of[u as usize] = c as u32;
+            class_of[u as usize] = cur_cls;
         }
-        let hklen = half_key_len(lang);
-        for m in 0..2 {
-            let hk: Vec<Vec<u8>> = cls.key.iter().map(|k| half_key_lang(k, m as u8 + 1, lang)).collect();
-            let mut idx: Vec<u32> = (0..cls.key.len() as u32).collect();
-            let mut ra: Vec<usize> = (0..hk.len()).collect();
-            nr_heapsort2(&mut ra, &mut idx, |a, b| cmp_prefix(&hk[a], &hk[b], hklen));
-            cls.half_keys[m] = ra.iter().map(|&i| hk[i].clone()).collect();
-            cls.half_order[m] = idx;
+        drop(packed);
+        let (half_order, half_keys) = build_half_orders(key.len(), |m, i| half_key_lang(&key[i], m as u8 + 1, lang));
+        Classes {
+            lang,
+            key,
+            count,
+            start,
+            units: order,
+            class_of,
+            half_order,
+            half_keys,
+            key7: Vec::new(),
         }
-        cls
     }
 
     pub fn n_classes(&self) -> usize {
@@ -482,35 +544,17 @@ impl Classes {
     /// `FUN_10019450`: the contiguous run of classes whose key matches `k` in
     /// its first `n` bytes. Returns `(first, count)`.
     pub fn find_class_range(&self, k: &[u8; 5], n: usize) -> (u32, u32) {
-        let len = self.key.len() as i32;
-        let (mut lo, mut hi) = (0i32, len - 1);
-        if hi < 0 {
+        let len = self.key.len();
+        if len == 0 {
             return (0, 0);
         }
-        let mid = loop {
-            let mid = (lo + hi) / 2;
-            let c = cmp_prefix(k, &self.key[mid as usize], n);
-            if c == 0 {
-                break mid;
-            }
-            if c < 0 {
-                hi = mid - 1;
-            } else {
-                lo = mid + 1;
-            }
-            if hi < lo {
-                return (0, 0);
-            }
-        };
-        let mut first = mid;
-        while first > 0 && cmp_prefix(k, &self.key[first as usize - 1], n) == 0 {
-            first -= 1;
+        let target = &k[..n];
+        let first = self.key.partition_point(|x| &x[..n] < target);
+        if first >= len || &self.key[first][..n] != target {
+            return (0, 0);
         }
-        let mut last = mid;
-        while last < len - 1 && cmp_prefix(k, &self.key[last as usize + 1], n) == 0 {
-            last += 1;
-        }
-        (first as u32, (last - first + 1) as u32)
+        let cnt = self.key[first..].partition_point(|x| &x[..n] <= target);
+        (first as u32, cnt as u32)
     }
 
     /// `FUN_1002df50`: range of the half-phone ordering whose keys match `hk` in
@@ -519,46 +563,24 @@ impl Classes {
     pub fn find_half_range(&self, hk: &[u8], plen: usize) -> (usize, usize) {
         let m = (hk[0] != 0) as usize;
         let keys = &self.half_keys[m];
-        let n = keys.len() as i32;
-        let mut lo = 0i32;
-        let mut hi = n - 1;
-        let found = loop {
-            if cmp_prefix(hk, &keys[lo as usize], plen) == 0 {
-                break lo;
-            }
-            if cmp_prefix(hk, &keys[hi as usize], plen) == 0 {
-                break hi;
-            }
-            if hi - lo < 2 {
-                return (0, 0);
-            }
-            let mid = (hi - lo) / 2 + lo;
-            let c = cmp_prefix(hk, &keys[mid as usize], plen);
-            if c == 0 {
-                break mid;
-            }
-            if c < 0 {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        };
-        let mut first = found;
-        while first >= 1 && cmp_prefix(hk, &keys[first as usize - 1], plen) == 0 {
-            first -= 1;
+        let n = keys.len();
+        if n == 0 {
+            return (0, 0);
         }
-        let mut last = found;
-        while last < n - 1 && cmp_prefix(hk, &keys[last as usize + 1], plen) == 0 {
-            last += 1;
+        let target = &hk[..plen];
+        let first = keys.partition_point(|x| &x[..plen] < target);
+        if first >= n || &keys[first][..plen] != target {
+            return (0, 0);
         }
-        (first as usize, (last - first + 1) as usize)
+        let cnt = keys[first..].partition_point(|x| &x[..plen] <= target);
+        (first, cnt)
     }
 }
 
-/// Numerical Recipes `sort2` heapsort, as `FUN_1002dd70` implements it: sorts
-/// `ra` by `cmp` carrying `rb` along. Equal keys land in heapsort order, which
-/// decides the order of classes inside a half-phone range.
-fn nr_heapsort2<F: Fn(usize, usize) -> i32>(ra: &mut [usize], rb: &mut [u32], cmp: F) {
+/// Numerical Recipes `sort2` heapsort, as `FUN_1002dd70` implements it, with the 11-byte half key
+/// in the high 88 bits and index in the low 32 bits. Equal keys land in heapsort order.
+fn nr_heapsort2_packed(ra: &mut [u128]) {
+    const KEY_MASK: u128 = 0xffff_ffff_ffff_ffff_ffff_ff00_0000_0000;
     let n = ra.len();
     if n < 2 {
         return;
@@ -567,32 +589,28 @@ fn nr_heapsort2<F: Fn(usize, usize) -> i32>(ra: &mut [usize], rb: &mut [u32], cm
     let mut l = (n >> 1) + 1;
     let mut ir = n;
     loop {
-        let (rra, rrb);
+        let rra;
         if l > 1 {
             l -= 1;
             rra = ra[l - 1];
-            rrb = rb[l - 1];
         } else {
             rra = ra[ir - 1];
-            rrb = rb[ir - 1];
             ra[ir - 1] = ra[0];
-            rb[ir - 1] = rb[0];
             ir -= 1;
             if ir == 1 {
                 ra[0] = rra;
-                rb[0] = rrb;
                 return;
             }
         }
+        let rra_key = rra & KEY_MASK;
         let mut i = l;
         let mut j = l + l;
         while j <= ir {
-            if j < ir && cmp(ra[j - 1], ra[j]) < 0 {
+            if j < ir && (ra[j - 1] & KEY_MASK) < (ra[j] & KEY_MASK) {
                 j += 1;
             }
-            if cmp(rra, ra[j - 1]) < 0 {
+            if rra_key < (ra[j - 1] & KEY_MASK) {
                 ra[i - 1] = ra[j - 1];
-                rb[i - 1] = rb[j - 1];
                 i = j;
                 j <<= 1;
             } else {
@@ -600,6 +618,5 @@ fn nr_heapsort2<F: Fn(usize, usize) -> i32>(ra: &mut [usize], rb: &mut [u32], cm
             }
         }
         ra[i - 1] = rra;
-        rb[i - 1] = rrb;
     }
 }

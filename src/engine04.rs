@@ -13,8 +13,8 @@ use crate::prosody;
 use crate::unitsel04::{Selector04, Word04 as SelWord04};
 use crate::wave::{DecodeWindow, Record, TYPE_UNIT};
 use crate::wave04::{
-    build_records04, chunk_sizes04, generate_phrase04, primary_from_entry, Channel04, ChunkRec, PhraseInput04, Target04,
-    Word04,
+    build_records04, chunk_sizes04, generate_phrase04_with, Channel04, ChunkRec, PhraseInput04,
+    PhraseScratch04, Target04, Word04,
 };
 
 /// One sentence ready for waveform generation.
@@ -33,10 +33,9 @@ pub struct Synth04 {
 }
 
 /// Unit global ids of a phrase's records, in record order (0 for silence).
-fn record_uids(words: &[Word04], recs: &[Record]) -> Vec<u32> {
-    recs.iter()
-        .map(|r| if r.typ == TYPE_UNIT { words[r.word as usize].targets[r.unit as usize].uid } else { 0 })
-        .collect()
+fn record_uids_into(words: &[Word04], recs: &[Record], out: &mut Vec<u32>) {
+    out.clear();
+    out.extend(recs.iter().map(|r| if r.typ == TYPE_UNIT { words[r.word as usize].targets[r.unit as usize].uid } else { 0 }));
 }
 
 fn ss_off(v: u32) -> usize {
@@ -143,23 +142,29 @@ pub fn front04(fe: &crate::text04::Fe, src: &[u8], ch: &Channel04) -> Vec<Front0
         .collect()
 }
 
-/// Prosody, unit selection and the record-builder view of one sentence. A negative first pause takes the
-/// channel's (`fe_ProcessNextSentence`), capped at 20000.
-pub fn sentence04(ss: &mut Ss04, trees: &prosody::Trees, sel: &mut Selector04, rates: &Rates04, ch: &Channel04) -> Sentence04 {
+/// Prosody, unit selection and the record-builder view of one sentence, reusing `sw` word buffers.
+pub fn sentence04_with(
+    ss: &mut Ss04,
+    trees: &prosody::Trees,
+    sel: &mut Selector04,
+    sw: &mut Vec<SelWord04>,
+    rates: &Rates04,
+    ch: &Channel04,
+) -> Sentence04 {
     let mut ps = ss_to_prosody04(ss);
     prosody::predict_durations(trees, &mut ps);
     prosody::predict_pitch(trees, &mut ps);
     write_prosody04(ss, &ps);
     let nw = ss.n_words();
-    let mut sw: Vec<SelWord04> = (0..nw)
-        .map(|i| {
-            let w = Ss04::word(i);
-            let base = ss_off(ss.u32(w + wd::SYL_PTR));
-            let syls: Vec<Vec<u8>> =
-                (0..ss.i16(w + wd::N_SYL).max(0) as usize).map(|k| ss.b[base + k * SYL_SIZE..base + (k + 1) * SYL_SIZE].to_vec()).collect();
-            SelWord04::from_raw(&ss.b[w - 4..w - 4 + 0x300], &syls)
-        })
-        .collect();
+    if sw.len() < nw {
+        sw.resize_with(nw, SelWord04::default);
+    }
+    for i in 0..nw {
+        let w = Ss04::word(i);
+        let nsyl = ss.i16(w + wd::N_SYL).max(0) as usize;
+        let base = if nsyl > 0 { ss_off(ss.u32(w + wd::SYL_PTR)) } else { 0 };
+        sw[i].set_from_ss(&ss.b[w - 4..w - 4 + 0x300], &ss.b[base..], nsyl, SYL_SIZE);
+    }
     let at = |v: &[i32], i: usize| v.get(i).copied().unwrap_or(-1);
     let mut words: Vec<Word04> = (0..nw)
         .map(|i| Word04 {
@@ -182,34 +187,43 @@ pub fn sentence04(ss: &mut Ss04, trees: &prosody::Trees, sel: &mut Selector04, r
         let e = Ss04::phrase(g);
         let (first, n) = (ss.i16(e + ph::FIRST).max(0) as usize, ss.i16(e + ph::N_WORDS).max(0) as usize);
         phrases.push((first, n));
-        let r = sel.select_phrase(&mut sw, first, n);
-        for (k, t) in r.targets.iter().enumerate() {
-            let (db, file) = primary_from_entry(&r.db[k]);
+        let (targets, uids, dbs, files) = sel.select_phrase_fast(&mut sw[..nw], first, n);
+        for (k, t) in targets.iter().enumerate() {
             let wi = t.word as usize;
             let center = ss.u8(Ss04::word(wi) + wd::CTX + 5 * t.phone as usize + 1);
-            words[wi].targets.push(Target04 { phone: t.phone, half: t.half, db, file, center, uid: r.uids[k] as u32 });
+            words[wi].targets.push(Target04 { phone: t.phone, half: t.half, db: dbs[k], file: files[k], center, uid: uids[k] as u32 });
         }
     }
     Sentence04 { words, phrases }
 }
 
-/// Every phrase of every sentence in order. `cont` is `TIB+0x1132b8`, seeded true once per request and
-/// cleared by the first word 0 that consumes it (`pause_samples04`). A phrase the builder rejects (more
-/// than 0x3fc records) produces nothing here; the engine re-plays the previous phrase's stale records.
-pub fn synth_request04(bank: &Bank, sentences: &[Sentence04], ch: &Channel04) -> io::Result<Synth04> {
-    let mut win = DecodeWindow::default();
+/// Prosody, unit selection and the record-builder view of one sentence. A negative first pause takes the
+/// channel's (`fe_ProcessNextSentence`), capped at 20000.
+pub fn sentence04(ss: &mut Ss04, trees: &prosody::Trees, sel: &mut Selector04, rates: &Rates04, ch: &Channel04) -> Sentence04 {
+    let mut sw = Vec::new();
+    sentence04_with(ss, trees, sel, &mut sw, rates, ch)
+}
+
+/// Every phrase of every sentence in order reusing `win` and `wave_sc`.
+pub fn synth_request04_with(
+    bank: &Bank,
+    sentences: &[Sentence04],
+    ch: &Channel04,
+    win: &mut DecodeWindow,
+    wave_sc: &mut PhraseScratch04,
+) -> io::Result<Synth04> {
     let mut out = Vec::new();
     let mut cont = true;
     let mut chunk_in: Vec<Vec<ChunkRec>> = Vec::new();
     for s in sentences {
         for &(first, n) in &s.phrases {
             let Some(recs) = build_records04(&s.words, first, n, ch, &mut cont) else { continue };
-            let uids = record_uids(&s.words, &recs);
-            let mut trace = Vec::new();
-            let start = out.len();
-            generate_phrase04(&mut win, bank, &PhraseInput04 { records: &recs, uids: &uids }, &mut out, Some(&mut trace))?;
+            let mut uids = std::mem::take(&mut wave_sc.uids);
+            let mut trace = std::mem::take(&mut wave_sc.trace);
+            record_uids_into(&s.words, &recs, &mut uids);
+            trace.clear();
+            generate_phrase04_with(win, bank, &PhraseInput04 { records: &recs, uids: &uids }, &mut out, Some(&mut trace), wave_sc)?;
             let end = out.len();
-            let _ = start;
             chunk_in.push(
                 recs.iter()
                     .enumerate()
@@ -221,7 +235,18 @@ pub fn synth_request04(bank: &Bank, sentences: &[Sentence04], ch: &Channel04) ->
                     })
                     .collect(),
             );
+            wave_sc.uids = uids;
+            wave_sc.trace = trace;
         }
     }
     Ok(Synth04 { pcm: out, chunks: chunk_sizes04(&chunk_in) })
+}
+
+/// Every phrase of every sentence in order. `cont` is `TIB+0x1132b8`, seeded true once per request and
+/// cleared by the first word 0 that consumes it (`pause_samples04`). A phrase the builder rejects (more
+/// than 0x3fc records) produces nothing here; the engine re-plays the previous phrase's stale records.
+pub fn synth_request04(bank: &Bank, sentences: &[Sentence04], ch: &Channel04) -> io::Result<Synth04> {
+    let mut win = DecodeWindow::default();
+    let mut wave_sc = PhraseScratch04::default();
+    synth_request04_with(bank, sentences, ch, &mut win, &mut wave_sc)
 }

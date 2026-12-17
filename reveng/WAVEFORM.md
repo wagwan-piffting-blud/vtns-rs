@@ -571,7 +571,9 @@ ported; the native engine hands PCM to its caller.
 | Paul04 | no smoother, but the record builder, unmodified OLA and PSOLA are rewritten (section "2004 build", `src/wave04.rs`) |
 
 Port: `wave::generate_phrase_traced_era` (2009: no `smooth_joins`); the engine calls it with the 2009 era and passes
-centre index 1 of the 5-byte label to the record builder. All 13 formats and the lip-sync log are unchanged. See
+centre index 1 of the 5-byte label to the record builder. The engine uses the `_with` variants
+(`generate_phrase_traced_era_with`, 2004: `generate_phrase04_with`), which take reusable buffers (`WaveScratch`,
+`PhraseScratch04`); the plain functions allocate their own. All 13 formats and the lip-sync log are unchanged. See
 [OLD_PAUL.md](OLD_PAUL.md).
 
 ## 2004 build (`Era::Paul04`, `src/wave04.rs`, `src/engine04.rs`)

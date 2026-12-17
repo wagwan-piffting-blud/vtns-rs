@@ -320,15 +320,14 @@ pub fn resolve_word0_pause(tib: &mut Tib, chan: &Channel, cont: bool, captured: 
 /// array is what `wav_BuildUnitRecords` reads at `SS+0x4770c`). `None` on
 /// the engine's own failure paths (merge word-count mismatch, a word with
 /// no phones, or a sentence too long to break under the 1000-half-phone cap).
-pub fn run_ling(lex: &Lexicon, input: &SentenceInput, cursor: i32) -> Option<(Wa, Ss, Tib)> {
+/// `run_ling`, reusing caller `ws` and `ss` buffers (caller must ensure `ws.b` and `ss.b` start zeroed).
+pub fn run_ling_with(lex: &Lexicon, input: &SentenceInput, cursor: i32, ws: &mut Ws, ss: &mut Ss) -> Option<(Wa, Tib)> {
     let mut wa = input.wa.clone();
     let n = wa.n();
-    let mut ws = Ws::new();
-    ling::analysis::tag_and_pronounce(&mut ws, &mut wa, n, lex, &lex.poly);
-    if !ling::merge::merge(&ws, &mut wa) {
+    ling::analysis::tag_and_pronounce(ws, &mut wa, n, lex, &lex.poly);
+    if !ling::merge::merge(ws, &mut wa) {
         return None;
     }
-    let mut ss = Ss::new();
     ss.set_i16(2, n as i16);
     fn map(m: &[i32]) -> Option<&[i32]> {
         if m.is_empty() {
@@ -338,52 +337,70 @@ pub fn run_ling(lex: &Lexicon, input: &SentenceInput, cursor: i32) -> Option<(Wa
         }
     }
     let pos = ling::words::TextPos { cursor, map_start: map(&input.map_start), map_end: map(&input.map_end) };
-    if !ling::words::build_word_phone_records(&mut ss, &wa, &input.kind7, &pos) {
+    if !ling::words::build_word_phone_records(ss, &wa, &input.kind7, &pos) {
         return None;
     }
     let mut tib = input.tib.clone();
-    if !ling::breaks::assign_phrase_breaks(&mut ss, &mut tib, &wa, &lex.engbi) {
+    if !ling::breaks::assign_phrase_breaks(ss, &mut tib, &wa, &lex.engbi) {
         return None;
     }
     let strs = WordStrings { wa: &wa };
-    ling::context::build_phone_contexts(&mut ss, &strs);
+    ling::context::build_phone_contexts(ss, &strs);
+    Some((wa, tib))
+}
+
+pub fn run_ling(lex: &Lexicon, input: &SentenceInput, cursor: i32) -> Option<(Wa, Ss, Tib)> {
+    let mut ws = Ws::new();
+    let mut ss = Ss::new();
+    let (wa, tib) = run_ling_with(lex, input, cursor, &mut ws, &mut ss)?;
     Some((wa, ss, tib))
 }
 
-/// Prosody's view of a finished `Ss`: phone codes/syllable-position codes,
-/// syllable attributes and per-word breaks, read straight off the raw
-/// record bytes `run_ling` left. Durations/tone/F0 start zeroed; call
-/// `predict_durations`/`predict_pitch` on the result, then `write_prosody`
-/// to store them back into the `Ss`.
-pub fn ss_to_prosody(ss: &Ss) -> prosody::Sentence {
-    let mut s = prosody::Sentence::default();
+/// Prosody's view of a finished `Ss`, reusing `s` buffers.
+pub fn ss_to_prosody_into(ss: &Ss, s: &mut prosody::Sentence) {
+    s.era = Era::V2014;
     let nw = ss.n_words();
+    if s.words.len() < nw {
+        s.words.resize_with(nw, prosody::Word::default);
+    } else {
+        s.words.truncate(nw);
+    }
     for i in 0..nw {
         let w = Ss::word(i);
         let n = ss.u8(w + wr::N_PHONES) as usize;
-        let codes: Vec<u8> = (0..n).map(|k| ss.u8(w + wr::CODES + k)).collect();
-        let pos_code: Vec<i8> = (0..n).map(|k| ss.u8(w + wr::SYLPOS + k) as i8).collect();
+        let pw = &mut s.words[i];
+        pw.codes.clear();
+        pw.codes.extend((0..n).map(|k| ss.u8(w + wr::CODES + k)));
+        pw.pos_code.clear();
+        pw.pos_code.extend((0..n).map(|k| ss.u8(w + wr::SYLPOS + k) as i8));
         let nsyl = ss.u8(w + wr::N_SYL) as usize;
-        let syl_base = ss.deref(ss.u32(w + wr::SYL_PTR));
-        let syllables = (0..nsyl)
-            .map(|k| {
-                let o = syl_base.unwrap_or(0) + k * ling::SYL_SIZE;
-                prosody::Syllable {
-                    b0: ss.u8(o + ling::syl::STRESS) as i8,
-                    b1: ss.u8(o + ling::syl::SHAPE) as i8,
-                    b2: ss.u8(o + ling::syl::POSITION) as i8,
-                    tone: 0,
-                    f0: [0; 12],
-                    first_phone: ss.u8(o + ling::syl::FIRST_PHONE),
-                    n_phones: ss.u8(o + ling::syl::N_PHONES),
-                }
-            })
-            .collect();
-        let brk = ss.u8(w + wr::BRK);
-        s.words.push(prosody::Word { codes, pos_code, syllables, brk, dur: vec![0; n] });
+        let syl_base = ss.deref(ss.u32(w + wr::SYL_PTR)).unwrap_or(0);
+        pw.syllables.clear();
+        pw.syllables.reserve(nsyl);
+        for k in 0..nsyl {
+            let o = syl_base + k * ling::SYL_SIZE;
+            pw.syllables.push(prosody::Syllable {
+                b0: ss.u8(o + ling::syl::STRESS) as i8,
+                b1: ss.u8(o + ling::syl::SHAPE) as i8,
+                b2: ss.u8(o + ling::syl::POSITION) as i8,
+                tone: 0,
+                f0: [0; 12],
+                first_phone: ss.u8(o + ling::syl::FIRST_PHONE),
+                n_phones: ss.u8(o + ling::syl::N_PHONES),
+            });
+        }
+        pw.brk = ss.u8(w + wr::BRK);
+        pw.dur.clear();
+        pw.dur.resize(n, 0);
     }
     let np = ss.n_phrases();
-    s.phrase_words = (0..np).map(|g| ss.i16(Ss::phrase(g) + 2).max(0) as usize).collect();
+    s.phrase_words.clear();
+    s.phrase_words.extend((0..np).map(|g| ss.i16(Ss::phrase(g) + 2).max(0) as usize));
+}
+
+pub fn ss_to_prosody(ss: &Ss) -> prosody::Sentence {
+    let mut s = prosody::Sentence::default();
+    ss_to_prosody_into(ss, &mut s);
     s
 }
 
@@ -408,50 +425,68 @@ pub fn write_prosody(ss: &mut Ss, s: &prosody::Sentence) {
     }
 }
 
+/// `run_ling` + prosody, reusing `s` buffers.
+pub fn run_prosody_with(trees: &Trees, ss: &mut Ss, s: &mut prosody::Sentence) {
+    ss_to_prosody_into(ss, s);
+    prosody::predict_durations(trees, s);
+    prosody::predict_pitch(trees, s);
+    write_prosody(ss, s);
+}
+
 /// `run_ling` + prosody (durations, tone, smoothed F0) on one sentence,
 /// leaving the results in `ss`.
 pub fn run_prosody(trees: &Trees, ss: &mut Ss) {
-    let mut s = ss_to_prosody(ss);
-    prosody::predict_durations(trees, &mut s);
-    prosody::predict_pitch(trees, &mut s);
-    write_prosody(ss, &s);
+    let mut s = prosody::Sentence::default();
+    run_prosody_with(trees, ss, &mut s);
+}
+
+/// Unit selection's view of every word in a finished, prosody-filled `Ss`, reusing `out`.
+pub fn ss_to_unitsel_words_into(ss: &Ss, out: &mut Vec<unitsel::Word>) {
+    let nw = ss.n_words();
+    if out.len() < nw {
+        out.resize_with(nw, unitsel::Word::default);
+    } else {
+        out.truncate(nw);
+    }
+    for i in 0..nw {
+        let w = Ss::word(i);
+        let nsyl = ss.u8(w + wr::N_SYL) as usize;
+        let syl_base = ss.deref(ss.u32(w + wr::SYL_PTR)).unwrap_or(0);
+        out[i].set_from_ss_era(&ss.b[w..w + ling::WORD_SIZE], &ss.b[syl_base..], nsyl, ling::SYL_SIZE, Era::V2014);
+    }
 }
 
 /// Unit selection's view of every word in a finished, prosody-filled `Ss`
 /// (`unitsel::Word::from_raw` over the same raw record/syllable bytes
 /// `write_prosody` just wrote).
 pub fn ss_to_unitsel_words(ss: &Ss) -> Vec<unitsel::Word> {
+    let mut out = Vec::new();
+    ss_to_unitsel_words_into(ss, &mut out);
+    out
+}
+
+/// Per-word waveform inputs into `out`, reusing allocation.
+pub fn ss_word_info_into(ss: &Ss, input: &SentenceInput, out: &mut Vec<WordInfo>) {
     let nw = ss.n_words();
-    (0..nw)
-        .map(|i| {
-            let w = Ss::word(i);
-            let raw = ss.b[w..w + ling::WORD_SIZE].to_vec();
-            let nsyl = ss.u8(w + wr::N_SYL) as usize;
-            let syl_base = ss.deref(ss.u32(w + wr::SYL_PTR));
-            let syls: Vec<Vec<u8>> = (0..nsyl)
-                .map(|k| {
-                    let o = syl_base.unwrap_or(0) + k * ling::SYL_SIZE;
-                    ss.b[o..o + ling::SYL_SIZE].to_vec()
-                })
-                .collect();
-            unitsel::Word::from_raw(&raw, &syls)
-        })
-        .collect()
+    out.clear();
+    out.reserve(nw);
+    for i in 0..nw {
+        out.push(WordInfo {
+            brk: ss.u8(Ss::word(i) + wr::BRK),
+            pitch: input.pitch.get(i).copied().unwrap_or(100),
+            speed: input.speed.get(i).copied().unwrap_or(100),
+            volume: input.volume.get(i).copied().unwrap_or(100),
+        });
+    }
 }
 
 /// Per-word waveform inputs (`wave::WordInfo`): the break code `assign_phrase_breaks`
 /// resolved, and the per-word rates the caller supplied (channel defaults,
 /// or VTML-resolved rates once the text front end produces them).
 pub fn ss_word_info(ss: &Ss, input: &SentenceInput) -> Vec<WordInfo> {
-    let nw = ss.n_words();
-    (0..nw)
-        .map(|i| WordInfo {
-            brk: ss.u8(Ss::word(i) + wr::BRK),
-            pitch: input.pitch.get(i).copied().unwrap_or(100),
-            speed: input.speed.get(i).copied().unwrap_or(100),
-            volume: input.volume.get(i).copied().unwrap_or(100),
-        })
-        .collect()
+    let mut out = Vec::new();
+    ss_word_info_into(ss, input, &mut out);
+    out
 }
 
 /// One phrase's unit-selection result turned into the waveform stage's
@@ -514,16 +549,19 @@ impl Engine {
         let era = Era::detect(&bank, &m16, Lang::Eng)?;
         let cep = CepDist::load(&m16.join("ttsdata").join("dist_tbl").join("cepdist.tbl"))?;
         let sd = ScalarDist::build();
-        let (cls, trees, lex, fe) = if era.is_2009() || era.is_2004() {
-            let trees = if matches!(era, Era::Paul09 | Era::Paul04) {
+        let (cls, trees, lex, fe) = if era.is_2004() {
+            // Paul04 uses `Paul04::cls` and `Paul04::fe.lex`, so skip the 2009/2014 structures.
+            let trees = Trees::load_tree2(&m16.join("ttsdata").join("tree"))?;
+            let fe = text::Fe { era, ..Default::default() };
+            (Classes::default(), trees, Lexicon::default(), fe)
+        } else if era.is_2009() {
+            let trees = if era == Era::Paul09 {
                 Trees::load_tree2(&m16.join("ttsdata").join("tree"))?
             } else {
                 Trees::load(&m16.join("ttsdata").join("tree3"))?
             };
-            // Paul04 selects with `Paul04::cls`; these paul09 tables only fill the field.
-            // The 2004 install has its own front end (`Paul04::fe`); this one stays empty.
-            let fe = if era.is_2004() { text::Fe { era, ..Default::default() } } else { text::Fe::load_era(&common, era)? };
-            (Classes::build_era(&bank, if era.is_2004() { Era::Paul09 } else { era }), trees, Lexicon::open_era(&dict, era)?, fe)
+            let fe = text::Fe::load_era(&common, era)?;
+            (Classes::build_era(&bank, era), trees, Lexicon::open_era(&dict, era)?, fe)
         } else {
             (Classes::build(&bank), Trees::load(&m16.join("ttsdata").join("tree3"))?, Lexicon::open(&dict)?, text::Fe::load(&common)?)
         };
@@ -538,32 +576,85 @@ impl Engine {
     /// The 2004 pipeline: `engine04::front04`, the linguistic stage, SS passes, prosody, `Selector04` and
     /// `engine04::synth_request04`. The 2004 DLL has no comma-pause or emphasis setting.
     fn speak04(&self, p: &Paul04, text: &[u8]) -> io::Result<(Vec<i16>, Vec<usize>)> {
-        use crate::engine04::{front04, sentence04, synth_request04};
-        use crate::ling04::sentence::{self as s04, Ss04};
-        let mut ch = crate::wave04::Channel04::default();
-        ch.apply(self.chan.pitch, self.chan.speed, self.chan.volume, self.chan.sent_pause_ms);
-        let mut sel = crate::unitsel04::Selector04::new(&self.bank, &p.cls, &self.cep, &self.sd);
-        let mut ws = Ws::new();
-        let mut sents = Vec::new();
-        for f in front04(&p.fe, text, &ch) {
-            let mut wa = f.wa;
-            crate::ling04::merge::analyze(&mut wa, &mut ws, &p.fe.lex, 0);
-            let mut ss = Ss04::new();
-            ss.set_i16(2, wa.n() as i16);
-            s04::build_words(&mut ss, &wa);
-            if !s04::assign_breaks(&mut ss, &f.brk) {
-                continue;
-            }
-            s04::build_contexts(&mut ss);
-            sents.push(sentence04(&mut ss, &self.trees, &mut sel, &f.rates, &ch));
+        use std::cell::RefCell;
+        struct Scratch04 {
+            ws: Ws,
+            ws_dirty: bool,
+            ss: crate::ling04::sentence::Ss04,
+            ss_dirty: bool,
+            sel_state: crate::unitsel04::SelectorState04,
+            words_buf: Vec<crate::unitsel04::Word04>,
+            win: crate::wave::DecodeWindow,
+            wave_sc: crate::wave04::PhraseScratch04,
         }
-        let s = synth_request04(&self.bank, &sents, &ch)?;
-        let mut end = 0usize;
-        let ends = s.chunks.iter().map(|&b| {
-            end += b / 2;
-            end
-        });
-        Ok((s.pcm, ends.collect()))
+        impl Scratch04 {
+            fn new() -> Self {
+                Scratch04 {
+                    ws: Ws::new(),
+                    ws_dirty: false,
+                    ss: crate::ling04::sentence::Ss04::new(),
+                    ss_dirty: false,
+                    sel_state: crate::unitsel04::SelectorState04::default(),
+                    words_buf: Vec::new(),
+                    win: crate::wave::DecodeWindow::default(),
+                    wave_sc: crate::wave04::PhraseScratch04::default(),
+                }
+            }
+        }
+        std::thread_local! {
+            static SCRATCH04: RefCell<Scratch04> = RefCell::new(Scratch04::new());
+        }
+        let run = |sc: &mut Scratch04| -> io::Result<(Vec<i16>, Vec<usize>)> {
+            use crate::engine04::{front04, sentence04_with, synth_request04_with};
+            use crate::ling04::sentence as s04;
+            let mut ch = crate::wave04::Channel04::default();
+            ch.apply(self.chan.pitch, self.chan.speed, self.chan.volume, self.chan.sent_pause_ms);
+            let mut sel = crate::unitsel04::Selector04::with_state(
+                &self.bank,
+                &p.cls,
+                &self.cep,
+                &self.sd,
+                std::mem::take(&mut sc.sel_state),
+            );
+            sel.reset();
+            sc.win.reset();
+            // One `Ws` lasts for all sentences of a request.
+            if sc.ws_dirty {
+                sc.ws.b.fill(0);
+            }
+            sc.ws_dirty = true;
+            let mut sents = Vec::new();
+            for f in front04(&p.fe, text, &ch) {
+                let mut wa = f.wa;
+                crate::ling04::merge::analyze(&mut wa, &mut sc.ws, &p.fe.lex, 0);
+                if sc.ss_dirty {
+                    sc.ss.b.fill(0);
+                }
+                sc.ss_dirty = true;
+                sc.ss.set_i16(2, wa.n() as i16);
+                s04::build_words(&mut sc.ss, &wa);
+                if !s04::assign_breaks(&mut sc.ss, &f.brk) {
+                    continue;
+                }
+                s04::build_contexts(&mut sc.ss);
+                sents.push(sentence04_with(&mut sc.ss, &self.trees, &mut sel, &mut sc.words_buf, &f.rates, &ch));
+            }
+            sc.sel_state = sel.into_state();
+            let s = synth_request04_with(&self.bank, &sents, &ch, &mut sc.win, &mut sc.wave_sc)?;
+            let mut end = 0usize;
+            let ends = s.chunks.iter().map(|&b| {
+                end += b / 2;
+                end
+            });
+            Ok((s.pcm, ends.collect()))
+        };
+        SCRATCH04.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut guard) => run(&mut guard),
+            Err(_) => {
+                let mut tmp = Scratch04::new();
+                run(&mut tmp)
+            }
+        })
     }
 
     /// `VT_SetPitchSpeedVolumePause_ENG` / `VT_SetCommaPause_ENG` /
@@ -616,7 +707,7 @@ impl Engine {
     /// `final_pause_ms` is the request's trailing-pause override
     /// (`TIB+0x122440`, always -1 here -- see `SentenceInput`'s doc; a real
     /// VTML end-of-text pause would need to reach this from the text stage).
-    fn synth_sentence(
+    fn synth_sentence_with(
         &self,
         sel: &mut Selector,
         ss: &Ss,
@@ -626,21 +717,34 @@ impl Engine {
         final_pause_ms: i32,
         out: &mut Vec<i16>,
         win: &mut DecodeWindow,
+        wave_sc: &mut wave::WaveScratch,
+        u_words: &mut Vec<unitsel::Word>,
+        words: &mut Vec<WordInfo>,
+        wave_targets: &mut Vec<wave::Target>,
+        recs: &mut Vec<wave::Record>,
+        halves: &mut Vec<u8>,
+        word_pauses: &mut Vec<i32>,
         trace: &mut Vec<wave::RecTrace>,
     ) -> io::Result<()> {
         let nw = ss.n_words();
         let era = self.era;
         let lay = ling::lay::Lay::of(era);
-        let (mut u_words, words, sent_type) = if era.is_2009() {
-            (engine09::ss_to_unitsel_words09(era, ss), engine09::ss_word_info09(era, ss, input), engine09::sentence_type09(era, ss))
+        let sent_type = if era.is_2009() {
+            engine09::ss_to_unitsel_words09_into(era, ss, u_words);
+            engine09::ss_word_info09_into(era, ss, input, words);
+            engine09::sentence_type09(era, ss)
         } else {
-            (ss_to_unitsel_words(ss), ss_word_info(ss, input), ss.u8(ling::SS_TYPE))
+            ss_to_unitsel_words_into(ss, u_words);
+            ss_word_info_into(ss, input, words);
+            ss.u8(ling::SS_TYPE)
         };
         // Non-final phrases select with the declarative type: 5 in 2014, 4 in the 2009 builds.
         let mid_type = if era.is_2009() { 4 } else { 5 };
         let np = ss.n_phrases();
+        word_pauses.clear();
+        word_pauses.extend_from_slice(&tib.pause[..=nw.min(tib.pause.len() - 1)]);
         let mut pause_st = PauseState {
-            word_pauses: tib.pause[..=nw.min(tib.pause.len() - 1)].to_vec(),
+            word_pauses: std::mem::take(word_pauses),
             cont_flag: *cont,
             final_pause_ms,
             ch_pitch: self.chan.pitch,
@@ -650,77 +754,175 @@ impl Engine {
             span_reset: None,
         };
         let mut first = 0usize;
-        for g in 0..np {
-            let e = Ss::phrase(g);
-            let nwp = ss.i16(e + 2).max(0) as usize;
-            let ftype = if g + 1 == np { sent_type } else { mid_type };
-            let r = sel.select_phrase(&mut u_words, first, nwp, ftype);
-            let targets = phrase_wave_targets(&self.bank, &r)?;
-            let center = |w: usize, k: usize| -> u8 {
-                if era.is_2009() {
-                    engine09::center09(era, ss, w, k)
-                } else {
-                    ss.u8(Ss::word(w) + wr::CTX + 7 * k + 2)
+        let res = (|| -> io::Result<()> {
+            for g in 0..np {
+                let e = Ss::phrase(g);
+                let nwp = ss.i16(e + 2).max(0) as usize;
+                let ftype = if g + 1 == np { sent_type } else { mid_type };
+                let (sel_targets, sel_uids) = sel.select_phrase_fast(u_words, first, nwp, ftype);
+                wave_targets.clear();
+                wave_targets.reserve(sel_targets.len());
+                halves.clear();
+                halves.reserve(sel_targets.len());
+                for (t, &uid) in sel_targets.iter().zip(sel_uids) {
+                    let db = self.bank.primary(uid)?;
+                    let file = self.bank.file_idx[uid as usize];
+                    wave_targets.push(wave::Target { word: t.word, phone: t.phone, half: t.half, db, file });
+                    halves.push(t.half);
                 }
-            };
-            let recs = wave::build_records(&targets, &words, &center, first as u16, g + 1 == np, &mut pause_st);
-            let halves: Vec<u8> = r.targets.iter().map(|t| t.half).collect();
-            let phrase_input = PhraseInput { records: &recs, uids: &r.uids, halves: &halves };
-            wave::generate_phrase_traced_era(win, &self.bank, &phrase_input, out, Some(trace), era)?;
-            first += nwp;
-        }
+                let center = |w: usize, k: usize| -> u8 {
+                    if era.is_2009() {
+                        engine09::center09(era, ss, w, k)
+                    } else {
+                        ss.u8(Ss::word(w) + wr::CTX + 7 * k + 2)
+                    }
+                };
+                wave::build_records_lang_into(
+                    wave_targets,
+                    words,
+                    &center,
+                    first as u16,
+                    g + 1 == np,
+                    &mut pause_st,
+                    0x5a,
+                    b'Z',
+                    b'^',
+                    b'[',
+                    recs,
+                );
+                let phrase_input = PhraseInput { records: recs, uids: sel_uids, halves };
+                wave::generate_phrase_traced_era_with(win, &self.bank, &phrase_input, out, Some(trace), era, wave_sc)?;
+                first += nwp;
+            }
+            Ok(())
+        })();
+        *word_pauses = std::mem::take(&mut pause_st.word_pauses);
         *cont = pause_st.cont_flag;
-        Ok(())
+        res
     }
 
-    /// Full pipeline from already-normalized sentences to PCM: `run_ling` +
-    /// `run_prosody` + unit selection + waveform generation per sentence,
-    /// then the channel's emphasis filter over the whole request (matching
-    /// `wave_parity.rs`'s `synth_capture`, which applies it once over the
-    /// concatenated PCM of every sentence/phrase, not per phrase). Also
-    /// returns `wave::chunk_ends` over the whole request, for callers
-    /// encoding a chunk-sensitive format (Dialogic ADPCM).
-    ///
-    /// `cont` (`TIB+0x122850`) is seeded `true` here, exactly like
-    /// `FUN_10025fc0` seeds it once per TIB allocation (i.e. once per
-    /// request): true only until the first sentence's word 0 actually
-    /// consumes a leading gap in the waveform stage, false for every
-    /// sentence after that for the rest of the request -- see
-    /// `resolve_word0_pause`'s doc for how this was reversed (live
-    /// `vtprobe.exe` tracing, not just the decompile).
     pub fn synth_from_wa_traced(&self, sentences: &[SentenceInput]) -> io::Result<(Vec<i16>, Vec<usize>)> {
+        use std::cell::RefCell;
+        struct Scratch {
+            ws: Ws,
+            ws_dirty: bool,
+            ss: Ss,
+            ss_dirty: bool,
+            sel_state: unitsel::SelectorState,
+            win: DecodeWindow,
+            wave_sc: wave::WaveScratch,
+            prosody_sent: prosody::Sentence,
+            u_words: Vec<unitsel::Word>,
+            words_info: Vec<WordInfo>,
+            wave_targets: Vec<wave::Target>,
+            recs: Vec<wave::Record>,
+            halves: Vec<u8>,
+            word_pauses: Vec<i32>,
+            trace: Vec<wave::RecTrace>,
+        }
+        impl Scratch {
+            fn new() -> Self {
+                Scratch {
+                    ws: Ws::new(),
+                    ws_dirty: false,
+                    ss: Ss::new(),
+                    ss_dirty: false,
+                    sel_state: unitsel::SelectorState::default(),
+                    win: DecodeWindow::default(),
+                    wave_sc: wave::WaveScratch::default(),
+                    prosody_sent: prosody::Sentence::default(),
+                    u_words: Vec::new(),
+                    words_info: Vec::new(),
+                    wave_targets: Vec::new(),
+                    recs: Vec::new(),
+                    halves: Vec::new(),
+                    word_pauses: Vec::new(),
+                    trace: Vec::new(),
+                }
+            }
+        }
+        std::thread_local! {
+            static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::new());
+        }
         let era = self.era;
         if era.is_2004() {
             return Err(unsupported_2004());
         }
-        let mut sel = if era.is_2009() {
-            Selector::new_era(&self.bank, &self.cls, &self.cep, &self.sd, era)
-        } else {
-            Selector::new(&self.bank, &self.cls, &self.cep, &self.sd)
+        let run = |sc: &mut Scratch| -> io::Result<(Vec<i16>, Vec<usize>)> {
+            let mut sel = unitsel::Selector::with_state(
+                &self.bank,
+                &self.cls,
+                &self.cep,
+                &self.sd,
+                era,
+                crate::lang::Lang::Eng,
+                std::mem::take(&mut sc.sel_state),
+            );
+            sel.x64 = self.x64;
+            sel.reset();
+            sc.win.reset();
+            sc.trace.clear();
+            let mut out = Vec::new();
+            let mut cont = true;
+            let mut cursor = 0i32;
+            let res = (|| -> io::Result<()> {
+                for input in sentences {
+                    if sc.ws_dirty {
+                        sc.ws.b.fill(0);
+                    }
+                    sc.ws_dirty = true;
+                    if sc.ss_dirty {
+                        sc.ss.b.fill(0);
+                    }
+                    sc.ss_dirty = true;
+                    let ling = if era.is_2009() {
+                        engine09::run_ling09_with(era, &self.lex, input, cursor, &mut sc.ws, &mut sc.ss)
+                    } else {
+                        run_ling_with(&self.lex, input, cursor, &mut sc.ws, &mut sc.ss)
+                    };
+                    let Some((wa, mut tib)) = ling else { continue };
+                    cursor += wa.consumed();
+                    resolve_word0_pause(&mut tib, &self.chan, cont, input.captured);
+                    if era.is_2009() {
+                        engine09::run_prosody09_with(era, &self.trees, &mut sc.ss, &mut sc.prosody_sent);
+                    } else {
+                        run_prosody_with(&self.trees, &mut sc.ss, &mut sc.prosody_sent);
+                    }
+                    self.synth_sentence_with(
+                        &mut sel,
+                        &sc.ss,
+                        &tib,
+                        input,
+                        &mut cont,
+                        input.final_pause,
+                        &mut out,
+                        &mut sc.win,
+                        &mut sc.wave_sc,
+                        &mut sc.u_words,
+                        &mut sc.words_info,
+                        &mut sc.wave_targets,
+                        &mut sc.recs,
+                        &mut sc.halves,
+                        &mut sc.word_pauses,
+                        &mut sc.trace,
+                    )?;
+                }
+                Ok(())
+            })();
+            sc.sel_state = sel.into_state();
+            res?;
+            let ends = wave::chunk_ends(&sc.trace, out.len());
+            let mut st = 0i16;
+            wave::formats::emphasis(&mut out, self.chan.emphasis, &mut st);
+            Ok((out, ends))
         };
-        sel.x64 = self.x64;
-        sel.reset();
-        let mut win = DecodeWindow::default();
-        let mut out = Vec::new();
-        let mut trace = Vec::new();
-        let mut cont = true;
-        let mut cursor = 0i32;
-        for input in sentences {
-            let ling = if era.is_2009() { engine09::run_ling09(era, &self.lex, input, cursor) } else { run_ling(&self.lex, input, cursor) };
-            let Some((wa, mut ss, mut tib)) = ling else { continue };
-            cursor += wa.consumed();
-            resolve_word0_pause(&mut tib, &self.chan, cont, input.captured);
-            if era.is_2009() {
-                engine09::run_prosody09(era, &self.trees, &mut ss);
-            } else {
-                run_prosody(&self.trees, &mut ss);
+        SCRATCH.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut guard) => run(&mut guard),
+            Err(_) => {
+                let mut tmp = Scratch::new();
+                run(&mut tmp)
             }
-            self.synth_sentence(&mut sel, &ss, &tib, input, &mut cont, input.final_pause, &mut out, &mut win, &mut trace)?;
-        }
-        let ends = wave::chunk_ends(&trace, out.len());
-        let mut st = 0i16;
-        wave::formats::emphasis(&mut out, self.chan.emphasis, &mut st);
-        Ok((out, ends))
+        })
     }
 
     /// `synth_from_wa_traced` without the chunk boundaries.

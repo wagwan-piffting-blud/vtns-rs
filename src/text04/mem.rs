@@ -16,10 +16,14 @@ pub fn mem(va: u32) -> &'static [u8] {
     &d[off..]
 }
 
+#[inline]
+fn cstr_from(m: &'static [u8]) -> &'static [u8] {
+    &m[..m.iter().position(|&c| c == 0).unwrap_or(m.len())]
+}
+
 /// NUL-terminated engine string at `va`, without the NUL.
 pub fn s(va: u32) -> &'static [u8] {
-    let m = mem(va);
-    &m[..m.iter().position(|&c| c == 0).unwrap_or(m.len())]
+    cstr_from(mem(va))
 }
 
 /// `n` bytes of engine data at `va`.
@@ -46,36 +50,50 @@ pub fn sp(va: u32) -> &'static [u8] {
     s(rd_u32(va))
 }
 
+use std::sync::OnceLock;
+
 /// `(&DAT_1006a860)[(char)c]`: 0x80 upper, 0x40 lower, 0x10 digit, 0x08 punct, 0x04 space.
+#[inline]
 pub fn cls(c: u8) -> u8 {
-    b(0x1006a7e0, 384)[(c as i8 as i32 + 128) as usize]
+    static TAB: OnceLock<&'static [u8]> = OnceLock::new();
+    let t = TAB.get_or_init(|| &mem(0x1006a7e0)[..384]);
+    t[(c as i8 as i32 + 128) as usize]
 }
 
+#[inline]
 pub fn is_alpha(c: u8) -> bool {
     cls(c) & 0xc0 != 0
 }
 
+#[inline]
 pub fn is_digit(c: u8) -> bool {
     cls(c) & 0x10 != 0
 }
 
 /// `*(short *)(&DAT_1006aa60 + c * 2)`: the case-folding key of the insensitive compares.
+#[inline]
 pub fn fold(c: u8) -> i32 {
     fold_at(256 + 2 * c as usize)
 }
 
 /// The same table indexed by a signed `char` (`*(short *)(&DAT_1006aa60 + (char)c * 2)`).
+#[inline]
 pub fn fold_s(c: u8) -> i32 {
     fold_at((256 + 2 * c as i8 as i32) as usize)
 }
 
 /// `(&DAT_1006ad60)[(char)c * 2]`: the upper-casing table.
+#[inline]
 pub fn toupper(c: u8) -> u8 {
-    b(0x1006ac60, 768)[(256 + 2 * c as i8 as i32) as usize]
+    static TAB: OnceLock<&'static [u8]> = OnceLock::new();
+    let t = TAB.get_or_init(|| &mem(0x1006ac60)[..768]);
+    t[(256 + 2 * c as i8 as i32) as usize]
 }
 
+#[inline]
 fn fold_at(o: usize) -> i32 {
-    let m = b(0x1006a960, 768);
+    static TAB: OnceLock<&'static [u8]> = OnceLock::new();
+    let m = TAB.get_or_init(|| &mem(0x1006a960)[..768]);
     i16::from_le_bytes([m[o], m[o + 1]]) as i32
 }
 
@@ -214,13 +232,20 @@ impl Rec30 {
         if w.is_empty() {
             return -1;
         }
+        let n = self.count();
+        if n <= 0 {
+            return -1;
+        }
+        let base = mem(self.va);
+        let fast = (n as usize) * 0x30 <= base.len();
         let cmp = |k: &[u8]| if ins { stricmp(k, w) } else { strcmp(k, w) };
         let mut lo = 0;
-        let mut hi = self.count() - 1;
+        let mut hi = n - 1;
         let mut mid = hi;
         while lo <= hi {
             mid /= 2;
-            let c = cmp(self.key(mid));
+            let k = if fast { cstr_from(&base[mid as usize * 0x30..]) } else { self.key(mid) };
+            let c = cmp(k);
             if c == 0 {
                 return mid;
             }
@@ -262,19 +287,27 @@ impl Rec60 {
         if w.is_empty() {
             return -1;
         }
-        let (mut lo, mut hi) = (0, self.count() - 1);
+        let n = self.count();
+        if n <= 0 {
+            return -1;
+        }
+        let base = mem(self.va);
+        let fast = (n as usize) * 0x60 <= base.len();
+        let (mut lo, mut hi) = (0, n - 1);
         let mut mid = hi;
         while lo <= hi {
             mid /= 2;
-            let key = self.field(mid, 0);
+            let off = mid as usize * 0x60;
+            let key = if fast { cstr_from(&base[off..]) } else { self.field(mid, 0) };
             let l = key.len();
             let c = if mode == b'I' { strnicmp(key, w, l) } else { strncmp(key, w, l) };
             if c == 0 {
                 if at(w, l as isize) == 0 {
                     return mid;
                 }
-                let p = self.field(mid, 0x40);
-                if self.field(mid, 0x20).is_empty() && at(p, 0) == b'-' && stricmp(&w[l..], &p[1..]) == 0 {
+                let p = if fast { cstr_from(&base[off + 0x40..]) } else { self.field(mid, 0x40) };
+                let sing = if fast { cstr_from(&base[off + 0x20..]) } else { self.field(mid, 0x20) };
+                if sing.is_empty() && at(p, 0) == b'-' && stricmp(&w[l..], &p[1..]) == 0 {
                     return mid;
                 }
                 lo = mid + 1;
@@ -294,11 +327,18 @@ impl Rec60 {
         if w.is_empty() {
             return -1;
         }
-        let (mut lo, mut hi) = (0, self.count() - 1);
+        let n = self.count();
+        if n <= 0 {
+            return -1;
+        }
+        let base = mem(self.va);
+        let fast = (n as usize) * 0x60 <= base.len();
+        let (mut lo, mut hi) = (0, n - 1);
         let mut mid = hi;
         while lo <= hi {
             mid /= 2;
-            let c = strcmp(self.field(mid, 0), w);
+            let key = if fast { cstr_from(&base[mid as usize * 0x60..]) } else { self.field(mid, 0) };
+            let c = strcmp(key, w);
             if c == 0 {
                 return mid;
             }
@@ -310,7 +350,12 @@ impl Rec60 {
             mid = lo + hi;
         }
         if mode == b'W' {
-            return (0..self.count()).find(|&i| stricmp(self.field(i, 0), w) == 0).unwrap_or(-1);
+            return (0..n)
+                .find(|&i| {
+                    let key = if fast { cstr_from(&base[i as usize * 0x60..]) } else { self.field(i, 0) };
+                    stricmp(key, w) == 0
+                })
+                .unwrap_or(-1);
         }
         -1
     }
@@ -364,11 +409,22 @@ impl Ptab {
         if w.is_empty() {
             return -1;
         }
-        let (mut lo, mut hi) = (0, self.count() - 1);
+        let n = self.count();
+        if n <= 0 {
+            return -1;
+        }
+        let ptrs = mem(self.va);
+        let fast = (n as usize) * 4 <= ptrs.len();
+        let (mut lo, mut hi) = (0, n - 1);
         let mut mid = hi;
         while lo <= hi {
             mid /= 2;
-            let k = self.get(mid);
+            let k = if fast {
+                let o = mid as usize * 4;
+                s(u32::from_le_bytes([ptrs[o], ptrs[o + 1], ptrs[o + 2], ptrs[o + 3]]))
+            } else {
+                self.get(mid)
+            };
             let c = if ins { stricmp(k, w) } else { strcmp(k, w) };
             if c == 0 {
                 return mid;

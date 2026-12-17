@@ -188,51 +188,77 @@ impl Record {
 /// through; the window therefore persists for the whole request.
 pub struct DecodeWindow {
     buf: Vec<i16>,
+    coded: Vec<u8>,
+    full: Vec<i16>,
+    out: Vec<i16>,
 }
 
 impl Default for DecodeWindow {
     fn default() -> Self {
-        DecodeWindow { buf: vec![0i16; DECODE_WINDOW] }
+        DecodeWindow { buf: vec![0i16; DECODE_WINDOW], coded: Vec::new(), full: Vec::new(), out: Vec::new() }
     }
 }
 
 const DECODE_WINDOW: usize = 0x4e20 / 2;
 
 impl DecodeWindow {
-    /// `wav_DecodeUnit` 0x1002c8b0: decode, cut the record's span, apply volume.
-    pub fn decode(&mut self, bank: &Bank, uid: u32, rec: &Record) -> io::Result<Vec<i16>> {
-        let full = bank.decode(uid, &rec.db)?;
-        if full.len() > self.buf.len() {
-            self.buf.resize(full.len(), 0);
+    /// Start of a new request: an all-zero window, keeping the allocations.
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        self.buf.resize(DECODE_WINDOW, 0);
+    }
+
+    /// Decode, cut the record's span, apply volume into `self.out` and return it as a slice.
+    pub fn decode_slice(&mut self, bank: &Bank, uid: u32, rec: &Record) -> io::Result<&[i16]> {
+        bank.decode_into(uid, &rec.db, &mut self.coded, &mut self.full)?;
+        if self.full.len() > self.buf.len() {
+            self.buf.resize(self.full.len(), 0);
         }
-        self.buf[..full.len()].copy_from_slice(&full);
+        self.buf[..self.full.len()].copy_from_slice(&self.full);
         let start = if rec.mode == 2 {
             (rec.db.half1_len as i16).wrapping_sub(rec.ovl_l) as isize
         } else {
             0
         };
         let len = rec.len.max(0) as usize;
-        let mut out = vec![0i16; len];
-        for (k, o) in out.iter_mut().enumerate() {
-            let i = start + k as isize;
-            if i >= 0 && (i as usize) < self.buf.len() {
-                *o = self.buf[i as usize];
+        self.out.resize(len, 0);
+        if start >= 0 && start as usize + len <= self.buf.len() {
+            self.out.copy_from_slice(&self.buf[start as usize..start as usize + len]);
+        } else {
+            for (k, o) in self.out.iter_mut().enumerate() {
+                let i = start + k as isize;
+                *o = if i >= 0 && (i as usize) < self.buf.len() { self.buf[i as usize] } else { 0 };
             }
         }
         if rec.vol != 100 {
-            for s in out.iter_mut() {
+            for s in self.out.iter_mut() {
                 *s = sat16(*s as i32 * rec.vol / 100);
             }
         }
-        Ok(out)
+        Ok(&self.out)
     }
+
+    /// `wav_DecodeUnit` 0x1002c8b0: decode, cut the record's span, apply volume.
+    pub fn decode(&mut self, bank: &Bank, uid: u32, rec: &Record) -> io::Result<Vec<i16>> {
+        Ok(self.decode_slice(bank, uid, rec)?.to_vec())
+    }
+}
+
+/// Read pitch marks into `pm` reusing `raw` and `pm`.
+pub fn read_pitch_marks_into(bank: &Bank, uid: u32, rec: &Record, raw: &mut Vec<u8>, pm: &mut Vec<i16>) -> io::Result<()> {
+    bank.pitch_marks_into(uid, &rec.db, raw)?;
+    let off = rec.upm.wrapping_sub(rec.db.pm_pos) as usize;
+    pm.clear();
+    pm.extend((0..rec.n_pm as usize).map(|k| (raw.get(off + k).copied().unwrap_or(0) as i16) << 1));
+    Ok(())
 }
 
 /// `wav_ReadPitchMarks` 0x1002bbd0: `n_pm` bytes from `.upm` at `rec.upm`, doubled.
 pub fn read_pitch_marks(bank: &Bank, uid: u32, rec: &Record) -> io::Result<Vec<i16>> {
-    let all = bank.pitch_marks(uid, &rec.db)?;
-    let off = rec.upm.wrapping_sub(rec.db.pm_pos) as usize;
-    Ok((0..rec.n_pm as usize).map(|k| (all.get(off + k).copied().unwrap_or(0) as i16) << 1).collect())
+    let mut raw = Vec::new();
+    let mut pm = Vec::new();
+    read_pitch_marks_into(bank, uid, rec, &mut raw, &mut pm)?;
+    Ok(pm)
 }
 
 /// What the smoother needs to know about the selected path around one record.
@@ -522,7 +548,16 @@ pub fn ola_unmodified(tail: &mut Tail, src: &[i16], rec: &Record, flush: bool, o
     let base = out.len();
     let s = |i: i32| get(src, i) as i32;
     if !(tn > l && l < 1) {
-        let mut a = vec![0i16; l.max(0) as usize];
+        let lu = l.max(0) as usize;
+        let mut stack_a = [0i16; 512];
+        let mut heap_a = Vec::new();
+        let a: &mut [i16] = if lu <= stack_a.len() {
+            stack_a[..lu].fill(0);
+            &mut stack_a[..lu]
+        } else {
+            heap_a.resize(lu, 0);
+            &mut heap_a[..lu]
+        };
         if tn > 0 {
             let lim = tn.min(l);
             let den = if tn <= l { tn } else { l };
@@ -651,7 +686,9 @@ pub fn build_records(
     last_phrase: bool,
     st: &mut PauseState,
 ) -> Vec<Record> {
-    build_records_lang(targets, words, center, first_word, last_phrase, st, 0x5a, b'Z', b'^', b'[')
+    let mut recs = Vec::new();
+    build_records_lang_into(targets, words, center, first_word, last_phrase, st, 0x5a, b'Z', b'^', b'[', &mut recs);
+    recs
 }
 
 /// As `build_records`, with the silence/pad centre byte and the three break
@@ -670,7 +707,28 @@ pub fn build_records_lang(
     brk_b: u8,
     brk_comma: u8,
 ) -> Vec<Record> {
-    let mut recs: Vec<Record> = Vec::new();
+    let mut recs = Vec::new();
+    build_records_lang_into(targets, words, center, first_word, last_phrase, st, pad, brk_a, brk_b, brk_comma, &mut recs);
+    recs
+}
+
+/// As `build_records_lang`, appending into `recs` after clearing it to reuse capacity.
+#[allow(clippy::too_many_arguments)]
+pub fn build_records_lang_into(
+    targets: &[Target],
+    words: &[WordInfo],
+    center: &dyn Fn(usize, usize) -> u8,
+    first_word: u16,
+    last_phrase: bool,
+    st: &mut PauseState,
+    pad: u8,
+    brk_a: u8,
+    brk_b: u8,
+    brk_comma: u8,
+    recs: &mut Vec<Record>,
+) {
+    recs.clear();
+    recs.reserve(targets.len() + 2);
     for (t, tg) in targets.iter().enumerate() {
         let boundary = if t == 0 { tg.word as u16 == first_word } else { targets[t - 1].word != tg.word };
         if boundary {
@@ -697,7 +755,7 @@ pub fn build_records_lang(
         recs.push(r);
         if recs.len() > 1099 {
             recs.truncate(1100);
-            return recs;
+            return;
         }
     }
     if st.final_pause_ms > 0 && last_phrase {
@@ -706,7 +764,6 @@ pub fn build_records_lang(
         let len = scaled_pause(st.final_pause_ms << 4, speed);
         recs.push(Record::silence_pad(len, prev_word, st.ch_pitch, st.ch_volume, pad));
     }
-    recs
 }
 
 /// Everything `generate_phrase` needs per record besides the bank.
@@ -746,6 +803,22 @@ pub fn generate_phrase_traced(
     generate_phrase_traced_era(win, bank, input, out, trace, Era::V2014)
 }
 
+#[derive(Default)]
+struct PsolaScratch {
+    dst: Vec<i16>,
+    heap_a: Vec<i16>,
+    heap_b: Vec<i16>,
+}
+
+/// Reusable scratch buffers across `generate_phrase_traced_era_with` calls.
+#[derive(Default)]
+pub struct WaveScratch {
+    raw_upm: Vec<u8>,
+    pm: Vec<i16>,
+    epochs: Vec<Epoch>,
+    psola: PsolaScratch,
+}
+
 /// As `generate_phrase_traced`. The 2009 engines have no join smoother: julie09 `FUN_10029c20`
 /// decodes each record (`FUN_1002a800`) and goes straight to the overlap-add.
 pub fn generate_phrase_traced_era(
@@ -753,8 +826,22 @@ pub fn generate_phrase_traced_era(
     bank: &Bank,
     input: &PhraseInput,
     out: &mut Vec<i16>,
+    trace: Option<&mut Vec<RecTrace>>,
+    era: Era,
+) -> io::Result<()> {
+    let mut sc = WaveScratch::default();
+    generate_phrase_traced_era_with(win, bank, input, out, trace, era, &mut sc)
+}
+
+/// As `generate_phrase_traced_era`, reusing `sc` scratch buffers across units and phrases.
+pub fn generate_phrase_traced_era_with(
+    win: &mut DecodeWindow,
+    bank: &Bank,
+    input: &PhraseInput,
+    out: &mut Vec<i16>,
     mut trace: Option<&mut Vec<RecTrace>>,
     era: Era,
+    sc: &mut WaveScratch,
 ) -> io::Result<()> {
     let mut tail = Tail::default();
     let n = input.records.len();
@@ -763,7 +850,7 @@ pub fn generate_phrase_traced_era(
         let start = out.len();
         let mut rec = input.records[i].clone();
         if rec.is_silence() {
-            out.extend(std::iter::repeat(0i16).take(rec.len.max(0) as usize));
+            out.resize(out.len() + rec.len.max(0) as usize, 0);
             tail.samples.clear();
             if let Some(tr) = trace.as_deref_mut() {
                 tr.push(RecTrace { start, silence: true, len: rec.len, est_bytes: rec.len * 2 });
@@ -778,24 +865,27 @@ pub fn generate_phrase_traced_era(
             half: input.halves[t],
         };
         let smoothed = if era.is_2009() { None } else { smooth_joins(win, bank, &pi, &mut rec)? };
-        let (src, periods) = match smoothed {
-            Some(s) => (s.pcm, Some(s.periods)),
-            None => (win.decode(bank, pi.cur, &rec)?, None),
-        };
         if let Some(tr) = trace.as_deref_mut() {
             let est = (dur_factor(rec.dur) * rec.len + 50) / 100 * 2;
             tr.push(RecTrace { start, silence: false, len: rec.len, est_bytes: est });
         }
         let flush = i + 1 >= n || input.records[i + 1].is_silence();
-        if rec.pitch == 100 && dur_factor(rec.dur) == 100 {
-            ola_unmodified(&mut tail, &src, &rec, flush, out);
+        let unmodified = rec.pitch == 100 && dur_factor(rec.dur) == 100;
+        if let Some(s) = smoothed {
+            if unmodified {
+                ola_unmodified(&mut tail, &s.pcm, &rec, flush, out);
+            } else {
+                build_epochs_into(&s.periods, &rec, &mut sc.epochs);
+                psola_with(&mut tail, &s.pcm, &rec, &sc.epochs, flush, out, &mut sc.psola);
+            }
+        } else if unmodified {
+            let src = win.decode_slice(bank, pi.cur, &rec)?;
+            ola_unmodified(&mut tail, src, &rec, flush, out);
         } else {
-            let pm = match periods {
-                Some(p) => p,
-                None => read_pitch_marks(bank, pi.cur, &rec)?,
-            };
-            let epochs = build_epochs(&pm, &rec);
-            psola(&mut tail, &src, &rec, &epochs, flush, out);
+            read_pitch_marks_into(bank, pi.cur, &rec, &mut sc.raw_upm, &mut sc.pm)?;
+            let src = win.decode_slice(bank, pi.cur, &rec)?;
+            build_epochs_into(&sc.pm, &rec, &mut sc.epochs);
+            psola_with(&mut tail, src, &rec, &sc.epochs, flush, out, &mut sc.psola);
         }
     }
     Ok(())
@@ -943,18 +1033,26 @@ pub struct Epoch {
     pub pitch: i32,
 }
 
-pub fn build_epochs(pm: &[i16], rec: &Record) -> Vec<Epoch> {
+pub fn build_epochs_into(pm: &[i16], rec: &Record, out: &mut Vec<Epoch>) {
+    out.clear();
     let dfac = dur_factor(rec.dur);
     if rec.n_pm == 1 {
-        return vec![Epoch { pos: 0, p_left: rec.ovl_l as i32 - 1, p_right: 1, dfac, pitch: rec.pitch }];
+        out.push(Epoch { pos: 0, p_left: rec.ovl_l as i32 - 1, p_right: 1, dfac, pitch: rec.pitch });
+        return;
     }
-    let mut v = Vec::new();
+    let n = (rec.n_pm as usize).saturating_sub(1);
+    out.reserve(n);
     let mut pos = 0;
-    for k in 0..(rec.n_pm as usize).saturating_sub(1) {
+    for k in 0..n {
         let pl = get(pm, k as i32) as i32;
-        v.push(Epoch { pos, p_left: pl, p_right: get(pm, k as i32 + 1) as i32, dfac, pitch: rec.pitch });
+        out.push(Epoch { pos, p_left: pl, p_right: get(pm, k as i32 + 1) as i32, dfac, pitch: rec.pitch });
         pos += pl;
     }
+}
+
+pub fn build_epochs(pm: &[i16], rec: &Record) -> Vec<Epoch> {
+    let mut v = Vec::new();
+    build_epochs_into(pm, rec, &mut v);
     v
 }
 
@@ -981,19 +1079,22 @@ pub fn nearest_epoch(t: i32, ep: &[Epoch]) -> Option<usize> {
 /// cross-fade the analysis period to the right of the epoch is copied verbatim
 /// behind `op` and becomes the fade-out material of the next cross-fade.
 pub fn psola(tail: &mut Tail, src: &[i16], rec: &Record, ep: &[Epoch], flush: bool, out: &mut Vec<i16>) {
+    let mut sc = PsolaScratch::default();
+    psola_with(tail, src, rec, ep, flush, out, &mut sc);
+}
+
+fn psola_with(tail: &mut Tail, src: &[i16], rec: &Record, ep: &[Epoch], flush: bool, out: &mut Vec<i16>, sc: &mut PsolaScratch) {
     if rec.pitch == 100 && rec.dur == 100 {
         ola_unmodified(tail, src, rec, flush, out);
         return;
     }
     let base = out.len();
-    let mut dst: Vec<i16> = Vec::new();
-    let put = |dst: &mut Vec<i16>, i: i32, v: i16| {
-        let i = i as usize;
-        if dst.len() <= i {
-            dst.resize(i + 1, 0);
-        }
-        dst[i] = v;
-    };
+    sc.dst.clear();
+    let dst = &mut sc.dst;
+    let mut stack_a = [0i16; 512];
+    let mut stack_b = [0i16; 512];
+    let heap_a = &mut sc.heap_a;
+    let heap_b = &mut sc.heap_b;
     let at = |dst: &Vec<i16>, i: i32| get(dst, i);
     let s = |i: i32| get(src, i) as i32;
     let tail_n = tail.samples.len() as i32;
@@ -1012,7 +1113,18 @@ pub fn psola(tail: &mut Tail, src: &[i16], rec: &Record, ep: &[Epoch], flush: bo
         if l - pl + op > lim {
             l = pl - op + lim;
         }
-        let mut a = vec![0i16; l.max(0) as usize];
+        let lu = l.max(0) as usize;
+        let (a, b): (&mut [i16], &mut [i16]) = if lu <= stack_a.len() {
+            stack_a[..lu].fill(0);
+            stack_b[..lu].fill(0);
+            (&mut stack_a[..lu], &mut stack_b[..lu])
+        } else {
+            heap_a.clear();
+            heap_a.resize(lu, 0);
+            heap_b.clear();
+            heap_b.resize(lu, 0);
+            (&mut heap_a[..lu], &mut heap_b[..lu])
+        };
         if op != 0 {
             let n = prev_pr.min(l);
             let den = if l >= prev_pr { prev_pr } else { l };
@@ -1026,7 +1138,6 @@ pub fn psola(tail: &mut Tail, src: &[i16], rec: &Record, ep: &[Epoch], flush: bo
                 a[j as usize] = wmul(fall(j, den), tail.samples[j as usize] as i32);
             }
         }
-        let mut b = vec![0i16; l.max(0) as usize];
         if l >= pl {
             for j in 0..pl.max(0) {
                 b[(l - pl + j) as usize] = wmul(rise(j, pl), s(e.pos + j));
@@ -1036,12 +1147,16 @@ pub fn psola(tail: &mut Tail, src: &[i16], rec: &Record, ep: &[Epoch], flush: bo
                 b[j as usize] = wmul(rise(j, l), s(e.pos - l + pl + j));
             }
         }
-        for j in 0..l.max(0) {
-            put(&mut dst, op + j, b[j as usize].wrapping_add(a[j as usize]));
-        }
         let op1 = op + l;
+        let need_end = (op1 + e.p_right.max(0)) as usize;
+        if dst.len() < need_end {
+            dst.resize(need_end, 0);
+        }
+        for j in 0..lu {
+            dst[op as usize + j] = b[j].wrapping_add(a[j]);
+        }
         for j in 0..e.p_right.max(0) {
-            put(&mut dst, op1 + j, get(src, e.pos + pl + j));
+            dst[(op1 + j) as usize] = get(src, e.pos + pl + j);
         }
         op = op1;
         prev_pr = e.p_right;
@@ -1061,7 +1176,11 @@ pub fn psola(tail: &mut Tail, src: &[i16], rec: &Record, ep: &[Epoch], flush: bo
     }
     for j in 0..prev_pr.max(0) {
         let v = wmul(fall(j, prev_pr), at(&dst, op + j) as i32);
-        put(&mut dst, op + j, v);
+        let idx = (op + j) as usize;
+        if dst.len() <= idx {
+            dst.resize(idx + 1, 0);
+        }
+        dst[idx] = v;
     }
     out.extend((0..lim).map(|j| at(&dst, j)));
     debug_assert!(out.len() == base + lim.max(0) as usize);

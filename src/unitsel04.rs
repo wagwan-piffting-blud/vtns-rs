@@ -10,7 +10,7 @@
 //! join penalty, `FUN_1001bfb0` beam prune, `FUN_100136a0` / `FUN_10013af0` introsorts,
 //! `FUN_10012810` class build, `FUN_10021c70` half-key orderings.
 
-use crate::bank::Bank;
+use crate::bank::{Bank, Primary};
 use crate::unitsel::{CepDist, ScalarDist};
 
 #[path = "unitsel_tables_paul04.rs"]
@@ -61,13 +61,14 @@ pub fn half9(k: &[u8; 6], mode: u8) -> [u8; 9] {
 }
 
 /// Introsort of `FUN_100136a0` / `FUN_10013af0` (same algorithm, `gt(a, b)` is "a sorts after b").
-pub fn introsort<T: Copy>(arr: &mut [T], gt: &dyn Fn(&T, &T) -> bool) {
+pub fn introsort<T: Copy, F: Fn(&T, &T) -> bool>(arr: &mut [T], gt: &F) {
     let n = arr.len() as isize;
     if n < 2 {
         return;
     }
-    let mut stack_lo: Vec<isize> = Vec::new();
-    let mut stack_hi: Vec<isize> = Vec::new();
+    let mut stack_lo = [0isize; 512];
+    let mut stack_hi = [0isize; 512];
+    let mut sp = 0usize;
     let mut lo: isize = 0;
     let mut hi: isize = n - 1;
     loop {
@@ -120,16 +121,18 @@ pub fn introsort<T: Copy>(arr: &mut [T], gt: &dyn Fn(&T, &T) -> bool) {
                     heapsort(arr, jp as usize, right as usize, gt);
                     hi = j;
                 } else {
-                    stack_lo.push(jp);
-                    stack_hi.push(hi);
+                    stack_lo[sp] = jp;
+                    stack_hi[sp] = hi;
+                    sp += 1;
                     hi = j;
                 }
             } else if right < (left >> 5) {
                 heapsort(arr, lo as usize, left as usize, gt);
                 lo = jp;
             } else {
-                stack_lo.push(lo);
-                stack_hi.push(j);
+                stack_lo[sp] = lo;
+                stack_hi[sp] = j;
+                sp += 1;
                 lo = jp;
             }
         }
@@ -160,18 +163,17 @@ pub fn introsort<T: Copy>(arr: &mut [T], gt: &dyn Fn(&T, &T) -> bool) {
             tmp = keep;
             k += 1;
         }
-        match (stack_lo.pop(), stack_hi.pop()) {
-            (Some(l), Some(h)) => {
-                lo = l;
-                hi = h;
-            }
-            _ => return,
+        if sp == 0 {
+            return;
         }
+        sp -= 1;
+        lo = stack_lo[sp];
+        hi = stack_hi[sp];
     }
 }
 
 /// `FUN_100138f0` / `FUN_100134c0`: heapsort of `arr[off .. off + n]`.
-fn heapsort<T: Copy>(arr: &mut [T], off: usize, n: usize, gt: &dyn Fn(&T, &T) -> bool) {
+fn heapsort<T: Copy, F: Fn(&T, &T) -> bool>(arr: &mut [T], off: usize, n: usize, gt: &F) {
     if n <= 1 {
         return;
     }
@@ -246,8 +248,9 @@ fn heapsort<T: Copy>(arr: &mut [T], off: usize, n: usize, gt: &dyn Fn(&T, &T) ->
     }
 }
 
-/// Numerical Recipes `sort2` heapsort (`FUN_10021b30`) carrying `rb` along.
-fn nr_heapsort2<F: Fn(usize, usize) -> i32>(ra: &mut [usize], rb: &mut [u32], cmp: F) {
+/// Numerical Recipes `sort2` heapsort (`FUN_10021b30`) with the 9-byte key in the high 72 bits and `idx` in the low 32 bits.
+fn nr_heapsort2_packed(ra: &mut [u128]) {
+    const KEY_MASK: u128 = 0xffff_ffff_ffff_ffff_ff00_0000_0000_0000;
     let n = ra.len();
     if n < 2 {
         return;
@@ -255,32 +258,28 @@ fn nr_heapsort2<F: Fn(usize, usize) -> i32>(ra: &mut [usize], rb: &mut [u32], cm
     let mut l = (n >> 1) + 1;
     let mut ir = n;
     loop {
-        let (rra, rrb);
+        let rra;
         if l > 1 {
             l -= 1;
             rra = ra[l - 1];
-            rrb = rb[l - 1];
         } else {
             rra = ra[ir - 1];
-            rrb = rb[ir - 1];
             ra[ir - 1] = ra[0];
-            rb[ir - 1] = rb[0];
             ir -= 1;
             if ir == 1 {
                 ra[0] = rra;
-                rb[0] = rrb;
                 return;
             }
         }
+        let rra_key = rra & KEY_MASK;
         let mut i = l;
         let mut j = l + l;
         while j <= ir {
-            if j < ir && cmp(ra[j - 1], ra[j]) < 0 {
+            if j < ir && (ra[j - 1] & KEY_MASK) < (ra[j] & KEY_MASK) {
                 j += 1;
             }
-            if cmp(rra, ra[j - 1]) < 0 {
+            if rra_key < (ra[j - 1] & KEY_MASK) {
                 ra[i - 1] = ra[j - 1];
-                rb[i - 1] = rb[j - 1];
                 i = j;
                 j <<= 1;
             } else {
@@ -288,15 +287,16 @@ fn nr_heapsort2<F: Fn(usize, usize) -> i32>(ra: &mut [usize], rb: &mut [u32], cm
             }
         }
         ra[i - 1] = rra;
-        rb[i - 1] = rrb;
     }
 }
 
 /// Class index of the 2004 unit database (`FUN_10012810`, `FUN_10012ae0`, `FUN_10021c70`).
 pub struct Cls04 {
     pub key: Vec<[u8; 6]>,
-    /// Units of each class, ascending.
-    pub units: Vec<Vec<u32>>,
+    /// CSR offsets into `units` (`start.len() == key.len() + 1`).
+    pub start: Vec<u32>,
+    /// Units of each class, ascending within each class.
+    pub units: Vec<u32>,
     pub class_of: Vec<i32>,
     /// Class indices ordered by the left (0) / right (1) half-phone keys, and the keys in that order.
     pub half_order: [Vec<u32>; 2],
@@ -304,38 +304,125 @@ pub struct Cls04 {
 }
 
 impl Cls04 {
+    #[inline]
+    pub fn units_of(&self, c: usize) -> &[u32] {
+        &self.units[self.start[c] as usize..self.start[c + 1] as usize]
+    }
+
     pub fn build(bank: &Bank) -> Cls04 {
         let n = bank.len();
-        let keys: Vec<[u8; 6]> = bank.label5.iter().map(key6).collect();
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        order.sort_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]).then(a.cmp(&b)));
         let mut cls = Cls04 {
-            key: Vec::new(),
-            units: Vec::new(),
+            key: Vec::with_capacity(n / 4),
+            start: Vec::with_capacity(n / 4 + 1),
+            units: Vec::with_capacity(n),
             class_of: vec![0; n],
             half_order: [Vec::new(), Vec::new()],
             half_key: [Vec::new(), Vec::new()],
         };
-        for &u in &order {
-            let k = keys[u as usize];
-            if cls.key.last() != Some(&k) {
-                cls.key.push(k);
-                cls.units.push(Vec::new());
+        if n <= (1 << 24) {
+            let mut counts = [0usize; 256];
+            for l in &bank.label5 {
+                counts[tb(tab::T_C24, l[0]) as usize] += 1;
             }
-            cls.units.last_mut().unwrap().push(u);
-            cls.class_of[u as usize] = cls.key.len() as i32 - 1;
+            let mut offsets = [0usize; 256];
+            let mut acc = 0usize;
+            for b in 0..256 {
+                offsets[b] = acc;
+                acc += counts[b];
+            }
+            let mut write = offsets;
+            let mut packed = vec![0u64; n];
+            for (u, l) in bank.label5.iter().enumerate() {
+                let k = key6(l);
+                let b = k[0] as usize;
+                packed[write[b]] = ((k[1] as u64) << 56)
+                    | ((k[2] as u64) << 48)
+                    | ((k[3] as u64) << 40)
+                    | ((k[4] as u64) << 32)
+                    | ((k[5] as u64) << 24)
+                    | (u as u64);
+                write[b] += 1;
+            }
+            let mut prev_k: Option<[u8; 6]> = None;
+            let mut cur_cls = -1i32;
+            for b in 0..256 {
+                let start = offsets[b];
+                let end = write[b];
+                if start == end {
+                    continue;
+                }
+                let slice = &mut packed[start..end];
+                slice.sort_unstable();
+                for &p in slice.iter() {
+                    let u = (p & 0x00ff_ffff) as u32;
+                    let k = [
+                        b as u8,
+                        (p >> 56) as u8,
+                        (p >> 48) as u8,
+                        (p >> 40) as u8,
+                        (p >> 32) as u8,
+                        (p >> 24) as u8,
+                    ];
+                    if prev_k != Some(k) {
+                        cls.key.push(k);
+                        cls.start.push(cls.units.len() as u32);
+                        prev_k = Some(k);
+                        cur_cls += 1;
+                    }
+                    cls.units.push(u);
+                    cls.class_of[u as usize] = cur_cls;
+                }
+            }
+        } else {
+            let mut packed: Vec<u128> = bank
+                .label5
+                .iter()
+                .enumerate()
+                .map(|(u, l)| {
+                    let k = key6(l);
+                    let hi = u64::from_be_bytes([0, 0, k[0], k[1], k[2], k[3], k[4], k[5]]);
+                    ((hi as u128) << 32) | (u as u128)
+                })
+                .collect();
+            packed.sort_unstable();
+            let mut prev_k: Option<[u8; 6]> = None;
+            let mut cur_cls = -1i32;
+            for (i, &p) in packed.iter().enumerate() {
+                let u = p as u32;
+                let kb = ((p >> 32) as u64).to_be_bytes();
+                let k = [kb[2], kb[3], kb[4], kb[5], kb[6], kb[7]];
+                if prev_k != Some(k) {
+                    cls.key.push(k);
+                    cls.start.push(i as u32);
+                    prev_k = Some(k);
+                    cur_cls += 1;
+                }
+                cls.units.push(u);
+                cls.class_of[u as usize] = cur_cls;
+            }
         }
+        cls.start.push(n as u32);
+        let nc = cls.key.len();
         for m in 0..2 {
-            let hk: Vec<[u8; 9]> = cls.key.iter().map(|k| half9(k, m as u8 + 1)).collect();
-            let mut idx: Vec<u32> = (0..cls.key.len() as u32).collect();
-            let mut ra: Vec<usize> = (0..hk.len()).collect();
-            nr_heapsort2(&mut ra, &mut idx, |a, b| match hk[a].cmp(&hk[b]) {
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => 1,
-            });
-            cls.half_key[m] = ra.iter().map(|&i| hk[i]).collect();
-            cls.half_order[m] = idx;
+            let mut packed_hk: Vec<u128> = cls
+                .key
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let h = half9(k, m as u8 + 1);
+                    u128::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], 0, 0, 0, 0, 0, 0, 0]) | (i as u128)
+                })
+                .collect();
+            nr_heapsort2_packed(&mut packed_hk);
+            let mut half_order = Vec::with_capacity(nc);
+            let mut half_key = Vec::with_capacity(nc);
+            for &p in &packed_hk {
+                let b = p.to_be_bytes();
+                half_order.push(p as u32);
+                half_key.push([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]]);
+            }
+            cls.half_order[m] = half_order;
+            cls.half_key[m] = half_key;
         }
         cls
     }
@@ -350,7 +437,7 @@ impl Cls04 {
 
 /// A word record as the selector reads it: the 0x300 bytes starting at `SS + 0x648 + w * 0x2fc`
 /// (so the previous word's trailing flag byte is `raw[0]`), plus its syllable records.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Word04 {
     raw: Vec<u8>,
     syl_nph: Vec<i16>,
@@ -373,6 +460,25 @@ impl Word04 {
             })
             .collect();
         Word04 { raw: raw.to_vec(), syl_nph, syl_f0, ntargets: 0, first_target: 0 }
+    }
+
+    /// Populate this `Word04` in place from `Ss04` byte slices, reusing its existing buffers.
+    pub fn set_from_ss(&mut self, ss_raw: &[u8], syl_bytes: &[u8], nsyl: usize, syl_size: usize) {
+        self.raw.clear();
+        self.raw.extend_from_slice(ss_raw);
+        self.syl_nph.clear();
+        self.syl_f0.clear();
+        for k in 0..nsyl {
+            let s = &syl_bytes[k * syl_size..(k + 1) * syl_size];
+            self.syl_nph.push(i16::from_le_bytes([s[0x24], s[0x25]]));
+            let mut f = [0u8; 12];
+            for (i, v) in f.iter_mut().enumerate() {
+                *v = s[4 + 2 * i];
+            }
+            self.syl_f0.push(f);
+        }
+        self.ntargets = 0;
+        self.first_target = 0;
     }
 
     fn s16(&self, o: usize) -> i16 {
@@ -454,6 +560,56 @@ pub struct PhraseResult {
     pub db: Vec<[u8; 20]>,
 }
 
+/// Reusable scratch buffers for `Selector04` across `speak04` calls.
+#[derive(Default)]
+pub struct SelectorState04 {
+    tg: Vec<Tg>,
+    slots: Vec<Slot>,
+    list: Vec<i32>,
+    pool: Vec<Rec>,
+    n_targets: usize,
+    acc: Vec<[f32; BEAM]>,
+    back: Vec<[i16; BEAM]>,
+    expanded: Vec<Vec<(i32, u8, u8, u8)>>,
+    n_expanded: Vec<usize>,
+    cands: Vec<Vec<(Rec, i32)>>,
+    feats: Vec<[u8; 3]>,
+    classes_dbg: Vec<Vec<i32>>,
+    tmp_list: Vec<i32>,
+    tmp_recs: Vec<(f32, i32)>,
+    tmp_out: Vec<i32>,
+    tmp_dom: Vec<u8>,
+    path_buf: Vec<i16>,
+    out_uids: Vec<i32>,
+    out_db: Vec<Primary>,
+    out_files: Vec<u8>,
+}
+
+struct TargetCtx {
+    tl: [u8; 5],
+    half: u8,
+    unvoiced: u8,
+    strict_prev: bool,
+    strict_own: bool,
+    t3h: i32,
+    t3l: i32,
+    t4h: i32,
+    t4l: i32,
+    b04_tl0: u8,
+    c24_tl0: u8,
+    b04_tl1: u8,
+    st_t: usize,
+    b04_tl2: u8,
+    c84_tl2: u8,
+    e04_tl0_tc36: bool,
+    ec4_tl0_row: usize,
+    e04_tl2_tab: u32,
+    ec4_tl2_row: usize,
+    ka: usize,
+    kb: usize,
+    feat: [u8; 3],
+}
+
 pub struct Selector04<'a> {
     bank: &'a Bank,
     cls: &'a Cls04,
@@ -471,43 +627,100 @@ pub struct Selector04<'a> {
     cands: Vec<Vec<(Rec, i32)>>,
     feats: Vec<[u8; 3]>,
     classes_dbg: Vec<Vec<i32>>,
-    domain_of_file: Vec<u8>,
+    tmp_list: Vec<i32>,
+    tmp_recs: Vec<(f32, i32)>,
+    tmp_out: Vec<i32>,
+    tmp_dom: Vec<u8>,
+    path_buf: Vec<i16>,
+    out_uids: Vec<i32>,
+    out_db: Vec<Primary>,
+    out_files: Vec<u8>,
 }
 
 impl<'a> Selector04<'a> {
     pub fn new(bank: &'a Bank, cls: &'a Cls04, cep: &'a CepDist, sd: &'a ScalarDist) -> Selector04<'a> {
-        let mut domain_of_file = Vec::new();
-        for p in &bank.pools {
-            domain_of_file.push(p.domain);
-        }
+        Self::with_state(bank, cls, cep, sd, SelectorState04::default())
+    }
+
+    pub fn with_state(bank: &'a Bank, cls: &'a Cls04, cep: &'a CepDist, sd: &'a ScalarDist, state: SelectorState04) -> Selector04<'a> {
         Selector04 {
             bank,
             cls,
             cep,
             sd,
-            tg: Vec::new(),
-            slots: Vec::new(),
-            list: Vec::new(),
-            pool: vec![Rec::default(); POOL],
-            n_targets: 0,
-            acc: Vec::new(),
-            back: Vec::new(),
-            expanded: Vec::new(),
-            n_expanded: Vec::new(),
-            cands: Vec::new(),
-            feats: Vec::new(),
-            classes_dbg: Vec::new(),
-            domain_of_file,
+            tg: state.tg,
+            slots: state.slots,
+            list: state.list,
+            pool: state.pool,
+            n_targets: state.n_targets,
+            acc: state.acc,
+            back: state.back,
+            expanded: state.expanded,
+            n_expanded: state.n_expanded,
+            cands: state.cands,
+            feats: state.feats,
+            classes_dbg: state.classes_dbg,
+            tmp_list: state.tmp_list,
+            tmp_recs: state.tmp_recs,
+            tmp_out: state.tmp_out,
+            tmp_dom: state.tmp_dom,
+            path_buf: state.path_buf,
+            out_uids: state.out_uids,
+            out_db: state.out_db,
+            out_files: state.out_files,
         }
     }
 
+    /// Start of a new request: the state a new selector has, keeping the allocations.
+    pub fn reset(&mut self) {
+        self.tg.clear();
+        self.slots.clear();
+        self.list.clear();
+        self.pool.fill(Rec::default());
+        self.n_targets = 0;
+        self.acc.clear();
+        self.back.clear();
+        self.expanded.clear();
+        self.n_expanded.clear();
+        self.cands.clear();
+        self.feats.clear();
+        self.classes_dbg.clear();
+    }
+
+    pub fn into_state(self) -> SelectorState04 {
+        SelectorState04 {
+            tg: self.tg,
+            slots: self.slots,
+            list: self.list,
+            pool: self.pool,
+            n_targets: self.n_targets,
+            acc: self.acc,
+            back: self.back,
+            expanded: self.expanded,
+            n_expanded: self.n_expanded,
+            cands: self.cands,
+            feats: self.feats,
+            classes_dbg: self.classes_dbg,
+            tmp_list: self.tmp_list,
+            tmp_recs: self.tmp_recs,
+            tmp_out: self.tmp_out,
+            tmp_dom: self.tmp_dom,
+            path_buf: self.path_buf,
+            out_uids: self.out_uids,
+            out_db: self.out_db,
+            out_files: self.out_files,
+        }
+    }
+
+    #[inline(always)]
     fn file_of(&self, uid: i32) -> usize {
         let u = uid as usize;
         self.bank.file_col[u] as usize + self.bank.file_idx[u] as usize
     }
 
+    #[inline(always)]
     fn domain(&self, uid: i32) -> u8 {
-        self.domain_of_file.get(self.file_of(uid)).copied().unwrap_or(0)
+        self.bank.domain_of_file.get(self.file_of(uid)).copied().unwrap_or(0)
     }
 
     fn ensure(&mut self, t: usize) {
@@ -527,7 +740,7 @@ impl<'a> Selector04<'a> {
         let hk = &self.cls.half_key[m];
         let p = plen.max(0) as usize;
         let start = hk.partition_point(|k| k[..p] < target[..p]);
-        let end = hk.partition_point(|k| k[..p] <= target[..p]);
+        let end = start + hk[start..].partition_point(|k| k[..p] <= target[..p]);
         if end > start {
             Some((start, end - start))
         } else {
@@ -536,7 +749,7 @@ impl<'a> Selector04<'a> {
     }
 
     /// `FUN_1001b510`: distance between a label's class key and a class key, for half targets.
-    fn key_dist(&self, k: &[u8; 6], ck: &[u8; 6], half: u8) -> i32 {
+    fn key_dist(k: &[u8; 6], ck: &[u8; 6], half: u8) -> i32 {
         let h1 = half9(k, half);
         let h2 = half9(ck, half);
         let mut i = 0;
@@ -562,58 +775,63 @@ impl<'a> Selector04<'a> {
     }
 
     /// `FUN_1001b670`: at most `maxc` classes of `classes`, closest first, else the list itself.
-    fn rank_limit(&self, maxc: usize, l: &[u8; 5], half: u8, classes: &[i32]) -> Vec<i32> {
+    fn rank_limit_into(cls: &Cls04, recs: &mut Vec<(f32, i32)>, maxc: usize, l: &[u8; 5], half: u8, classes: &[i32], out: &mut Vec<i32>) {
+        out.clear();
         if classes.len() <= maxc {
-            return classes.to_vec();
+            out.extend_from_slice(classes);
+            return;
         }
         let k = key6(l);
-        let mut recs: Vec<(f32, i32)> = Vec::new();
+        recs.clear();
         for &c in classes {
-            let d = self.key_dist(&k, &self.cls.key[c as usize], half);
+            let d = Self::key_dist(&k, &cls.key[c as usize], half);
             recs.push((d as f32, c));
             if recs.len() > 9999 {
                 break;
             }
         }
-        introsort(&mut recs, &|a, b| b.0 < a.0);
+        introsort(recs, &|a, b| b.0 < a.0);
         recs.truncate(maxc);
-        recs.iter().map(|r| r.1).collect()
+        out.extend(recs.iter().map(|r| r.1));
     }
 
     fn units_of(&self, classes: &[i32]) -> i32 {
-        classes.iter().map(|&c| self.cls.units[c as usize].len() as i32).sum()
+        classes.iter().map(|&c| self.cls.units_of(c as usize).len() as i32).sum()
     }
 
     /// `FUN_1001b780`: classes appended for one half-phone lookup of label `l`.
-    fn half_lookup(&self, l: &[u8; 5], half: u8, fl: bool) -> Vec<i32> {
-        let order = &self.cls.half_order[(half == 2) as usize];
-        let slice = |r: Option<(usize, usize)>| -> Vec<i32> {
-            match r {
-                Some((s, c)) => order[s..s + c].iter().map(|&x| x as i32).collect(),
-                None => Vec::new(),
+    fn half_lookup_into(&mut self, l: &[u8; 5], half: u8, fl: bool) {
+        let m = (half == 2) as usize;
+        let fill_slice = |cls: &Cls04, buf: &mut Vec<i32>, r: Option<(usize, usize)>| {
+            buf.clear();
+            if let Some((s, c)) = r {
+                buf.extend(cls.half_order[m][s..s + c].iter().map(|&x| x as i32));
             }
         };
         let mut plen = 9;
         let mut found = self.half_range(l, half, plen);
         if !fl {
-            return match found {
-                None => Vec::new(),
-                Some(_) => self.rank_limit(10, l, half, &slice(found)),
-            };
+            self.tmp_out.clear();
+            if found.is_some() {
+                fill_slice(self.cls, &mut self.tmp_list, found);
+                Self::rank_limit_into(self.cls, &mut self.tmp_recs, 10, l, half, &self.tmp_list, &mut self.tmp_out);
+            }
+            return;
         }
         while found.is_none() {
             plen -= 1;
             found = self.half_range(l, half, plen);
         }
-        let mut out = self.rank_limit(10, l, half, &slice(found));
-        let mut units = self.units_of(&out);
+        fill_slice(self.cls, &mut self.tmp_list, found);
+        Self::rank_limit_into(self.cls, &mut self.tmp_recs, 10, l, half, &self.tmp_list, &mut self.tmp_out);
+        let mut units = self.units_of(&self.tmp_out);
         while units < 3 && plen > 4 && (found.is_none() || l[3] % 10 != 5) {
             plen -= 1;
             found = self.half_range(l, half, plen);
-            out = self.rank_limit(10, l, half, &slice(found));
-            units = self.units_of(&out);
+            fill_slice(self.cls, &mut self.tmp_list, found);
+            Self::rank_limit_into(self.cls, &mut self.tmp_recs, 10, l, half, &self.tmp_list, &mut self.tmp_out);
+            units = self.units_of(&self.tmp_out);
         }
-        out
     }
 
     /// `FUN_1001b8c0`.
@@ -623,9 +841,9 @@ impl<'a> Selector04<'a> {
             if cnt > 0xbd {
                 return 0;
             }
-            let v = self.half_lookup(l, half, fl);
-            let n = v.len();
-            self.list.extend(v);
+            self.half_lookup_into(l, half, fl);
+            let n = self.tmp_out.len();
+            self.list.extend_from_slice(&self.tmp_out);
             n
         } else {
             if cnt > 0x13 {
@@ -715,9 +933,10 @@ impl<'a> Selector04<'a> {
         self.lattice(w.label(g.phone as usize), edge, 0, false);
         let sum = self.units_of(&self.list);
         if sum > 2 {
-            let mut c = self.list.clone();
-            c.sort_unstable();
-            self.slots[n].classes = c;
+            let classes = &mut self.slots[n].classes;
+            classes.clear();
+            classes.extend_from_slice(&self.list);
+            classes.sort_unstable();
             return 1;
         }
         0
@@ -742,9 +961,16 @@ impl<'a> Selector04<'a> {
             self.lattice(label, edge, half, false);
             self.list.sort_unstable();
             self.list.dedup();
-            let mut out = self.rank_limit(20, &label, half, &self.list.clone());
-            out.sort_unstable();
-            self.slots[n + h].classes = out;
+            Self::rank_limit_into(
+                self.cls,
+                &mut self.tmp_recs,
+                20,
+                &label,
+                half,
+                &self.list,
+                &mut self.slots[n + h].classes,
+            );
+            self.slots[n + h].classes.sort_unstable();
         }
         2
     }
@@ -856,6 +1082,18 @@ impl<'a> Selector04<'a> {
         [dc, f0[i1.min(11)], f0[i2.min(11)]]
     }
 
+    #[inline(always)]
+    fn slot_has_class(&self, t: usize, cl: i32) -> bool {
+        let c = &self.slots[t].classes;
+        if c.len() == 1 {
+            c[0] == cl
+        } else if c.len() > 8 {
+            c.binary_search(&cl).is_ok()
+        } else {
+            c.contains(&cl)
+        }
+    }
+
     /// `FUN_1001ad10`.
     fn contiguity(&mut self, t: usize, n: usize) {
         let flag = &self.bank.flag;
@@ -863,62 +1101,111 @@ impl<'a> Selector04<'a> {
         for i in 0..n {
             let uid = self.pool[i].id as usize;
             let mut back = 0u8;
-            let mut u = uid;
-            let mut cl = cof[uid];
-            let mut k = t as isize - 1;
-            while k >= 0 {
-                if self.tg[k as usize].half != 1 {
-                    if u == 0 || flag[u - 1] == 0 {
+            if t > 0 {
+                let mut u = uid;
+                let mut cl = 0i32;
+                let mut have_cl = false;
+                let mut k = t as isize - 1;
+                while k >= 0 {
+                    if self.tg[k as usize].half != 1 {
+                        if u == 0 || flag[u - 1] == 0 {
+                            break;
+                        }
+                        u -= 1;
+                        cl = cof[u];
+                        have_cl = true;
+                    } else if !have_cl {
+                        cl = cof[u];
+                        have_cl = true;
+                    }
+                    if cl < 0 || !self.slot_has_class(k as usize, cl) {
                         break;
                     }
-                    u -= 1;
-                    cl = cof[u];
+                    back += 1;
+                    k -= 1;
                 }
-                if cl < 0 || !self.slots[k as usize].classes.contains(&cl) {
-                    break;
-                }
-                back += 1;
-                k -= 1;
             }
             let mut fwd = 0u8;
-            let mut u = uid;
-            let mut cl = cof[uid];
-            let mut k = t + 1;
-            while k < self.n_targets {
-                if self.tg[k].half != 2 {
-                    if flag.get(u).copied().unwrap_or(0) == 0 {
+            if t + 1 < self.n_targets {
+                let mut u = uid;
+                let mut cl = 0i32;
+                let mut have_cl = false;
+                let mut k = t + 1;
+                while k < self.n_targets {
+                    if self.tg[k].half != 2 {
+                        if flag.get(u).copied().unwrap_or(0) == 0 {
+                            break;
+                        }
+                        u += 1;
+                        cl = cof.get(u).copied().unwrap_or(-1);
+                        have_cl = true;
+                    } else if !have_cl {
+                        cl = cof[u];
+                        have_cl = true;
+                    }
+                    if cl < 0 || !self.slot_has_class(k, cl) {
                         break;
                     }
-                    u += 1;
-                    cl = cof.get(u).copied().unwrap_or(-1);
+                    fwd += 1;
+                    k += 1;
                 }
-                if cl < 0 || !self.slots[k].classes.contains(&cl) {
-                    break;
-                }
-                fwd += 1;
-                k += 1;
             }
+            let run = back.wrapping_add(fwd).wrapping_add(1);
             let r = &mut self.pool[i];
             r.back = back;
             r.fwd = fwd;
-            r.run = back.wrapping_add(fwd).wrapping_add(1);
+            r.run = run;
+            r.score = (-(run as i32 * 2 + (back != 0 && fwd != 0) as i32)) as f32;
         }
     }
 
-    fn run_score(r: &Rec) -> f32 {
-        let run = r.run as i32;
-        if r.back != 0 && r.fwd != 0 {
-            (-(run * 2 + 1)) as f32
-        } else {
-            (run * -2) as f32
-        }
-    }
-
-    /// `FUN_1001a530`.
-    fn target_cost(&self, uid: i32, t: usize, feat: &[u8; 3], w: f32, words: &[Word04]) -> f32 {
+    fn make_target_ctx(&self, t: usize, feat: [u8; 3], words: &[Word04]) -> TargetCtx {
         let g = self.tg[t];
         let word = &words[g.word as usize];
         let tl = word.label(g.phone as usize);
+        let tc = tl[1];
+        let (ka, kb) = if g.half == 1 {
+            (0usize, 1usize)
+        } else if g.half == 2 {
+            (1, 2)
+        } else {
+            (0, 2)
+        };
+        let e04_tl2_tab = if tb(tab::T_E04, tl[2]) > 0 {
+            if tc == 0x42 || tc == 0x43 { tab::T_130 } else { tab::T_154 }
+        } else {
+            0
+        };
+        TargetCtx {
+            tl,
+            half: g.half,
+            unvoiced: g.unvoiced,
+            strict_prev: g.word != 0 && word.flag_prev() == 1,
+            strict_own: word.flag_own() == 1,
+            t3h: (tl[3] / 10) as i32,
+            t3l: (tl[3] % 10) as i32,
+            t4h: (tl[4] / 10) as i32,
+            t4l: (tl[4] % 10) as i32,
+            b04_tl0: tb(tab::T_B04, tl[0]),
+            c24_tl0: tb(tab::T_C24, tl[0]),
+            b04_tl1: tb(tab::T_B04, tc),
+            st_t: tb(tab::T_EC4, tc) as usize,
+            b04_tl2: tb(tab::T_B04, tl[2]),
+            c84_tl2: tb(tab::T_C84, tl[2]),
+            e04_tl0_tc36: tb(tab::T_E04, tl[0]) > 0 && tc == 0x36,
+            ec4_tl0_row: tb(tab::T_EC4, tl[0]) as usize * 3,
+            e04_tl2_tab,
+            ec4_tl2_row: tb(tab::T_EC4, tl[2]) as usize * 3,
+            ka,
+            kb,
+            feat,
+        }
+    }
+
+    /// `FUN_1001a530` with target context precomputed once for `t`.
+    #[inline]
+    fn target_cost_ctx(&self, ctx: &TargetCtx, uid: i32, w: f32) -> (f32, u8) {
+        let tl = ctx.tl;
         let ul = self.bank.label5[uid as usize];
         let mut pen: i32 = 0;
         let (tc, uc) = (tl[1], ul[1]);
@@ -926,83 +1213,71 @@ impl<'a> Selector04<'a> {
             if tc == 0x4b || uc == 0x4b {
                 pen = 100;
             } else {
-                pen = (if tb(tab::T_B04, uc) != tb(tab::T_B04, tc) { 0x3e3 } else { 0 }) + 5;
+                pen = (if tb(tab::T_B04, uc) != ctx.b04_tl1 { 0x3e3 } else { 0 }) + 5;
             }
         }
-        if ul[0] != tl[0] && g.half != 2 {
-            if tb(tab::T_C24, ul[0]) == tb(tab::T_C24, tl[0]) {
+        if ul[0] != tl[0] && ctx.half != 2 {
+            if tb(tab::T_C24, ul[0]) == ctx.c24_tl0 {
                 pen += 2;
-            } else if tb(tab::T_B04, ul[0]) == tb(tab::T_B04, tl[0]) {
+            } else if tb(tab::T_B04, ul[0]) == ctx.b04_tl0 {
                 pen += 5;
             } else {
                 pen += 100;
             }
         }
-        if ul[2] != tl[2] && g.half != 1 {
+        if ul[2] != tl[2] && ctx.half != 1 {
             if tl[2] == 0x5a || ul[2] == 0x4b {
                 pen += 100;
-            } else if tb(tab::T_C84, ul[2]) == tb(tab::T_C84, tl[2]) {
+            } else if tb(tab::T_C84, ul[2]) == ctx.c84_tl2 {
                 pen += 2;
-            } else if tb(tab::T_B04, ul[2]) == tb(tab::T_B04, tl[2]) {
+            } else if tb(tab::T_B04, ul[2]) == ctx.b04_tl2 {
                 pen += 5;
             } else {
                 pen += 100;
             }
         }
-        let (t3h, t3l) = ((tl[3] / 10) as i32, (tl[3] % 10) as i32);
         let (u3h, u3l) = ((ul[3] / 10) as i32, (ul[3] % 10) as i32);
-        if t3h < 4 && u3h < 4 && (g.word == 0 || word.flag_prev() != 1 || t3h == 0 || t3h == u3h) {
-            pen += ti(tab::T_060, (u3h + t3h * 4) as usize);
+        if ctx.t3h < 4 && u3h < 4 && (!ctx.strict_prev || ctx.t3h == 0 || ctx.t3h == u3h) {
+            pen += ti(tab::T_060, (u3h + ctx.t3h * 4) as usize);
         } else {
             pen += 1000;
         }
-        if t3l < 6 && u3l < 6 && (word.flag_own() != 1 || t3l == 0 || t3l == u3l) {
-            pen += ti(tab::T_0A0, (u3l + t3l * 6) as usize);
+        if ctx.t3l < 6 && u3l < 6 && (!ctx.strict_own || ctx.t3l == 0 || ctx.t3l == u3l) {
+            pen += ti(tab::T_0A0, (u3l + ctx.t3l * 6) as usize);
         } else {
             pen += 1000;
         }
-        let (t4h, t4l) = ((tl[4] / 10) as i32, (tl[4] % 10) as i32);
         let (u4h, u4l) = ((ul[4] / 10) as i32, (ul[4] % 10) as i32);
-        if t4h < 4 && u4h < 4 {
-            pen += ti(tab::T_060, (u4h + t4h * 4) as usize);
+        if ctx.t4h < 4 && u4h < 4 {
+            pen += ti(tab::T_060, (u4h + ctx.t4h * 4) as usize);
         } else {
             pen += 1000;
         }
-        if t4l < 6 && u4l < 6 {
-            pen += ti(tab::T_0A0, (u4l + t4l * 6) as usize);
+        if ctx.t4l < 6 && u4l < 6 {
+            pen += ti(tab::T_0A0, (u4l + ctx.t4l * 6) as usize);
         } else {
             pen += 1000;
         }
-        let st_t = tb(tab::T_EC4, tc) as usize;
         let st_u = tb(tab::T_EC4, uc) as usize;
-        if st_t != st_u {
-            pen += ti(tab::T_130, st_t * 3 + st_u);
-        } else if tb(tab::T_E04, tl[0]) > 0 && tc == 0x36 {
-            pen += ti(tab::T_130, tb(tab::T_EC4, tl[0]) as usize * 3 + tb(tab::T_EC4, ul[0]) as usize);
-        } else if tb(tab::T_E04, tl[2]) > 0 {
-            let a = tb(tab::T_EC4, tl[2]) as usize * 3 + tb(tab::T_EC4, ul[2]) as usize;
-            if tc == 0x42 || tc == 0x43 {
-                pen += ti(tab::T_130, a);
-            } else {
-                pen += ti(tab::T_154, a);
-            }
+        if ctx.st_t != st_u {
+            pen += ti(tab::T_130, ctx.st_t * 3 + st_u);
+        } else if ctx.e04_tl0_tc36 {
+            pen += ti(tab::T_130, ctx.ec4_tl0_row + tb(tab::T_EC4, ul[0]) as usize);
+        } else if ctx.e04_tl2_tab != 0 {
+            let a = ctx.ec4_tl2_row + tb(tab::T_EC4, ul[2]) as usize;
+            pen += ti(ctx.e04_tl2_tab, a);
         }
-        if self.domain(uid) == 100 {
+        let dom = self.domain(uid);
+        if dom == 100 {
             pen += 10;
         }
         let u = uid as usize;
-        let dd = self.sd.get(feat[0], self.bank.dur_code[u]);
+        let dd = self.sd.get(ctx.feat[0], self.bank.dur_code[u]);
         let cont: f32;
-        if g.unvoiced == 0 {
-            let (ka, kb) = if g.half == 1 {
-                (0usize, 1usize)
-            } else if g.half == 2 {
-                (1, 2)
-            } else {
-                (0, 2)
-            };
-            let a = self.sd.get(feat[1], self.bank.bounds[u][ka].feat_f);
-            let b = self.sd.get(feat[2], self.bank.bounds[u][kb].feat_f);
+        if ctx.unvoiced == 0 {
+            let bounds = &self.bank.bounds[u];
+            let a = self.sd.get(ctx.feat[1], bounds[ctx.ka].feat_f);
+            let b = self.sd.get(ctx.feat[2], bounds[ctx.kb].feat_f);
             let s = (b as f64 + a as f64) as f32;
             cont = (s as f64 + dd as f64) as f32;
         } else {
@@ -1011,30 +1286,33 @@ impl<'a> Selector04<'a> {
             }
             cont = (dd as f64 * ZERO_POINT_TWO) as f32;
         }
-        ((cont as f64) * (w as f64) + (pen as f32) as f64) as f32
+        ((((cont as f64) * (w as f64) + (pen as f32) as f64) as f32), dom)
     }
 
     /// `FUN_1001afc0`.
-    fn get_candidates(&mut self, t: usize, words: &[Word04]) {
+    fn get_candidates(&mut self, t: usize, words: &[Word04], debug: bool) {
         let feat = self.feature(t, words);
-        self.feats[t] = feat;
         let mut n = 0usize;
-        let cl = self.slots[t].classes.clone();
-        'outer: for &c in &cl {
-            let us = &self.cls.units[c as usize];
-            for &u in us {
-                self.pool[n].id = u as i32;
-                n += 1;
-                if n >= POOL {
-                    break 'outer;
-                }
+        for ci in 0..self.slots[t].classes.len() {
+            let c = self.slots[t].classes[ci] as usize;
+            let us = self.cls.units_of(c);
+            let avail = (POOL - n).min(us.len());
+            if self.pool.len() < n + avail {
+                self.pool.resize((n + avail).max(self.pool.len() * 2).min(POOL), Rec::default());
+            }
+            for (&u, dst) in us[..avail].iter().zip(&mut self.pool[n..n + avail]) {
+                dst.id = u as i32;
+            }
+            n += avail;
+            if n >= POOL {
+                break;
             }
         }
         self.contiguity(t, n);
-        self.n_expanded[t] = n;
-        self.expanded[t] = self.pool[..n.min(48)].iter().map(|r| (r.id, r.back, r.fwd, r.run)).collect();
-        for i in 0..n {
-            self.pool[i].score = Self::run_score(&self.pool[i]);
+        if debug {
+            self.feats[t] = feat;
+            self.n_expanded[t] = n;
+            self.expanded[t] = self.pool[..n.min(48)].iter().map(|r| (r.id, r.back, r.fwd, r.run)).collect();
         }
         introsort(&mut self.pool[..n], &|a, b| b.score < a.score);
         let nt = self.n_targets as i32;
@@ -1062,18 +1340,26 @@ impl<'a> Selector04<'a> {
             }
             count = i;
         }
+        let ctx = self.make_target_ctx(t, feat, words);
+        let need_dom = count > 0x1e;
+        if need_dom {
+            self.tmp_dom.resize(count, 0);
+        }
         for i in 0..count {
             let r = self.pool[i];
             let m = r.back.min(r.fwd) as f64;
             let w = (1.0 / ((r.run as f32) as f64 / 2.0 + (m as f32) as f64)) as f32;
-            let tc = self.target_cost(r.id, t, &feat, w, words);
+            let (tc, dom) = self.target_cost_ctx(&ctx, r.id, w);
             self.pool[i].tc = tc;
+            if need_dom {
+                self.tmp_dom[i] = dom;
+            }
         }
         let mut keep = count;
         if count > 0x1e {
             for i in sort_from..count {
                 let r = self.pool[i];
-                self.pool[i].score = if self.domain(r.id) == 100 { (r.tc as f64 * 5.0) as f32 } else { r.tc };
+                self.pool[i].score = if self.tmp_dom[i] == 100 { (r.tc as f64 * 5.0) as f32 } else { r.tc };
             }
             introsort(&mut self.pool[sort_from..count], &|a, b| b.score < a.score);
             keep = 0x1e;
@@ -1083,8 +1369,10 @@ impl<'a> Selector04<'a> {
         for i in 0..keep {
             slot.kept[i] = self.pool[i].id;
         }
-        self.cands[t] = (0..keep).map(|i| (self.pool[i], self.pool[i].id)).collect();
-        self.classes_dbg[t] = self.slots[t].classes.clone();
+        if debug {
+            self.cands[t] = (0..keep).map(|i| (self.pool[i], self.pool[i].id)).collect();
+            self.classes_dbg[t] = self.slots[t].classes.clone();
+        }
     }
 
     /// `FUN_1001aa20`.
@@ -1186,31 +1474,29 @@ impl<'a> Selector04<'a> {
         self.slots[t].n = if w > 5 { w as i16 } else { 5 };
     }
 
-    /// Port of `us_SelectUnitsForPhrase`; `first`/`nw` are the phrase's first word and word count.
-    pub fn select_phrase(&mut self, words: &mut [Word04], first: usize, nw: usize) -> PhraseResult {
-        self.tg.clear();
-        self.slots.clear();
+    fn select_phrase_core(&mut self, words: &mut [Word04], first: usize, nw: usize, debug: bool) -> usize {
         let n = self.build_targets(words, first, nw);
-        let mut res = PhraseResult::default();
         self.n_targets = n;
         if n == 0 {
-            return res;
+            return 0;
         }
-        self.tg.truncate(n);
-        self.slots.truncate(n);
-        self.acc = vec![[0.0; BEAM]; n];
-        self.back = vec![[0; BEAM]; n];
-        self.expanded = vec![Vec::new(); n];
-        self.n_expanded = vec![0; n];
-        self.cands = vec![Vec::new(); n];
-        self.feats = vec![[0; 3]; n];
-        self.classes_dbg = vec![Vec::new(); n];
-        self.get_candidates(0, words);
+        if self.acc.len() < n {
+            self.acc.resize(n, [0.0; BEAM]);
+            self.back.resize(n, [0; BEAM]);
+        }
+        if debug {
+            self.expanded = vec![Vec::new(); n];
+            self.n_expanded = vec![0; n];
+            self.cands = vec![Vec::new(); n];
+            self.feats = vec![[0; 3]; n];
+            self.classes_dbg = vec![Vec::new(); n];
+        }
+        self.get_candidates(0, words, debug);
         for j in 0..self.slots[0].n as usize {
             self.acc[0][j] = (self.pool[j].tc as f64 * ZERO_POINT_ONE) as f32;
         }
         for t in 1..n {
-            self.get_candidates(t, words);
+            self.get_candidates(t, words, debug);
             let cur = self.tg[t];
             let prv = self.tg[t - 1];
             let ty = if cur.unvoiced == 0 && prv.unvoiced == 0 { 0 } else { 1 };
@@ -1255,7 +1541,7 @@ impl<'a> Selector04<'a> {
             self.beam_prune(t);
         }
         let last = n - 1;
-        let mut path = vec![0i16; n];
+        self.path_buf.resize(n, 0);
         let nl = self.slots[last].n as usize;
         let mut best = 0usize;
         for p in 1..nl {
@@ -1263,11 +1549,36 @@ impl<'a> Selector04<'a> {
                 best = p;
             }
         }
-        path[last] = best as i16;
+        self.path_buf[last] = best as i16;
         for t in (1..n).rev() {
-            path[t - 1] = self.back[t][path[t] as usize];
+            self.path_buf[t - 1] = self.back[t][self.path_buf[t] as usize];
         }
-        res.targets = self.tg.clone();
+        n
+    }
+
+    /// Fast selection for synthesis: reuses internal buffers and skips diagnostic clones.
+    pub fn select_phrase_fast(&mut self, words: &mut [Word04], first: usize, nw: usize) -> (&[Tg], &[i32], &[Primary], &[u8]) {
+        let n = self.select_phrase_core(words, first, nw, false);
+        self.out_uids.clear();
+        self.out_db.clear();
+        self.out_files.clear();
+        for t in 0..n {
+            let uid = self.slots[t].kept[self.path_buf[t] as usize];
+            self.out_uids.push(uid);
+            self.out_db.push(self.bank.primary(uid as u32).unwrap_or_default());
+            self.out_files.push(self.file_of(uid) as u8);
+        }
+        (&self.tg[..n], &self.out_uids[..n], &self.out_db[..n], &self.out_files[..n])
+    }
+
+    /// Port of `us_SelectUnitsForPhrase`; `first`/`nw` are the phrase's first word and word count.
+    pub fn select_phrase(&mut self, words: &mut [Word04], first: usize, nw: usize) -> PhraseResult {
+        let n = self.select_phrase_core(words, first, nw, true);
+        let mut res = PhraseResult::default();
+        if n == 0 {
+            return res;
+        }
+        res.targets = self.tg[..n].to_vec();
         res.feats = self.feats.clone();
         res.classes = self.classes_dbg.clone();
         res.n_expanded = self.n_expanded.clone();
@@ -1278,7 +1589,7 @@ impl<'a> Selector04<'a> {
             res.kept.push(s.kept[..s.n as usize].to_vec());
             res.acc.push(self.acc[t][..s.n as usize].to_vec());
             res.back.push(self.back[t][..s.n as usize].to_vec());
-            let uid = s.kept[path[t] as usize];
+            let uid = s.kept[self.path_buf[t] as usize];
             res.uids.push(uid);
             let mut db = [0u8; 20];
             if let Ok(p) = self.bank.primary(uid as u32) {
@@ -1294,7 +1605,7 @@ impl<'a> Selector04<'a> {
             db[19] = self.file_of(uid) as u8;
             res.db.push(db);
         }
-        res.path = path;
+        res.path = self.path_buf[..n].to_vec();
         res
     }
 }

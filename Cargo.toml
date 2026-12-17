@@ -17,6 +17,7 @@ path = "src/bin/vtpaul.rs"
 opt-level = 3
 lto = true
 codegen-units = 1
+strip = "symbols"
 
 # Optimized like release, but without whole-program LTO, for the parity tests:
 # cargo test --profile fasttest

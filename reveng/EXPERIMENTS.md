@@ -167,6 +167,36 @@ support: Julie09 `norm_digits::digits_a` returns -1 for a group that is neither 
 
 Open: `.his` selection history (no capture); Spanish lip-sync log (2014 and 2009).
 
+## Speed and memory (2026-12-16)
+
+Changes to the port only, meant to leave the output as it was.
+
+| Area | Change |
+|---|---|
+| Model load | 2004 voices no longer build the unused 2009 classes and lexicon; class keys are sorted as packed integers |
+| Class tables | Half keys are inline `[u8; 11]` arrays (`Classes::half_keys`); 2004 class units are one flat array with offsets (`Cls04`) |
+| Unit selection | Per-target values computed once; class ranges found by binary search at both ends; no diagnostic copies in synthesis |
+| Shorten | 64-bit bit buffer; a separate loop per prediction mode |
+| Scratch buffers | English synthesis keeps its linguistic, prosody, selection and waveform buffers per thread and reuses them |
+
+State carried between requests: the engine starts every request with a zeroed decode window, candidate pool and 2009
+class-list buffer, and reads stale entries of them within the request. The reused buffers are therefore reset at the
+start of each request (`DecodeWindow::reset`, `Selector::reset`, `Selector04::reset`). In 2004 one `Ws` lasts for all
+sentences of a request; in 2009 and 2014 each sentence starts with a zeroed one.
+
+Check without the capture harness (Windows x64): 3,344 texts (the lines of these docs) spoken one after another by one
+`Engine` in one process, comparing the length and FNV-1a hash of each request's PCM. Three passes per voice: default settings;
+pitch 120, speed 150, volume 80; and `set_x64`.
+
+| Voice | Before | Result |
+|---|---|---|
+| Julie (2014), Paul (2004) | `324ce54` | 10,032/10,032 identical each |
+| March 2009 Julie | `80b4ed4` (the first commit that loads it) | 10,032/10,032 identical |
+
+The same run without the resets was identical too, so this corpus does not show that they matter.
+
+Not covered: the parity suites that need captures, the 2009 Paul and December 2009 Julie banks, and Violeta.
+
 ## Harness
 
 A full recapture stalled after a hook was added: 10 orphaned `fedump.exe` processes from earlier runs.
@@ -179,3 +209,4 @@ Killing them (matched by spawn time) let the batch finish. Use timeouts and kill
 - 2026-09-28: outside review exchange closed; `nmean` = 4 proven.
 - 2026-09-29: Violeta 2013 end to end 1327/1327.
 - 2026-10-05: 2009 engines bit-exact end to end (Paul09, Julie09 2741/2741; Violeta09 1366/1366).
+- 2026-12-16: speed and memory pass, output unchanged on the voices checked.

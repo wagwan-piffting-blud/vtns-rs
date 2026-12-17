@@ -210,6 +210,86 @@ impl Word {
         Self::from_raw_lang(raw, syls, Lang::Eng)
     }
 
+    /// Populate this `Word` in place from raw sentence/syllable slices for `era`, reusing existing Vec capacity.
+    pub fn set_from_ss_era(&mut self, raw: &[u8], syl_bytes: &[u8], nsyl: usize, syl_size: usize, era: Era) {
+        self.dur.clear();
+        self.ctx.clear();
+        self.ctx5.clear();
+        self.edge_code.clear();
+        self.mflag.clear();
+        self.syl_nph.clear();
+        self.syl_f0.clear();
+        if era == Era::V2014 {
+            self.set_from_ss_lang(raw, syl_bytes, nsyl, syl_size, Lang::Eng);
+            return;
+        }
+        let (n_ph_off, dur_off, ctx_off, edge_off, flag_off, syl_nph_off) = match era {
+            Era::Violeta09 => (0x465, 0x0e, 0xd6, 0x2ca, 0x478, 0x24),
+            _ => (0x2e4, 0x0a, 0x90, 0x1d5, 0x2fc, 0x1d),
+        };
+        self.flag = raw[flag_off];
+        self.brk = raw[flag_off + 1];
+        self.domain = 0;
+        let n_ph = raw[n_ph_off] as usize;
+        self.dur.reserve(n_ph);
+        self.ctx5.reserve(n_ph);
+        self.edge_code.reserve(n_ph);
+        for k in 0..n_ph {
+            self.dur.push(i16::from_le_bytes([raw[dur_off + 2 * k], raw[dur_off + 1 + 2 * k]]));
+            let mut c = [0u8; 5];
+            c.copy_from_slice(&raw[ctx_off + 5 * k..ctx_off + 5 + 5 * k]);
+            self.ctx5.push(c);
+            self.edge_code.push(raw[edge_off + k]);
+        }
+        self.syl_nph.reserve(nsyl);
+        self.syl_f0.reserve(nsyl);
+        for k in 0..nsyl {
+            let s = &syl_bytes[k * syl_size..(k + 1) * syl_size];
+            self.syl_nph.push(s[syl_nph_off]);
+            let mut f = [0i16; 12];
+            for (i, v) in f.iter_mut().enumerate() {
+                *v = i16::from_le_bytes([s[4 + 2 * i], s[5 + 2 * i]]);
+            }
+            self.syl_f0.push(f);
+        }
+    }
+
+    fn set_from_ss_lang(&mut self, raw: &[u8], syl_bytes: &[u8], nsyl: usize, syl_size: usize, lang: Lang) {
+        let (n_ph_off, dur_off, ctx_off, edge_off, dom_off, syl_nph_off) = match lang {
+            Lang::Eng => (0x95, 0x10, 0x96, 0x25d, 0x2df, 0x1d),
+            Lang::Spa => (0xdb, 0x10, 0xdc, 0x398, 0x3fc, 0x24),
+        };
+        self.domain = raw[dom_off];
+        self.flag = 0;
+        self.brk = 0;
+        let n_ph = raw[n_ph_off] as usize;
+        self.dur.reserve(n_ph);
+        self.ctx.reserve(n_ph);
+        self.edge_code.reserve(n_ph);
+        if lang == Lang::Eng {
+            self.mflag.reserve(n_ph);
+        }
+        for k in 0..n_ph {
+            self.dur.push(i16::from_le_bytes([raw[dur_off + 2 * k], raw[dur_off + 1 + 2 * k]]));
+            let mut c = [0u8; 7];
+            c.copy_from_slice(&raw[ctx_off + 7 * k..ctx_off + 7 + 7 * k]);
+            self.ctx.push(c);
+            self.edge_code.push(raw[edge_off + k]);
+            self.mflag.push(if lang == Lang::Eng { raw[0x29e + k] } else { 0 });
+        }
+        self.syl_nph.reserve(nsyl);
+        self.syl_f0.reserve(nsyl);
+        for k in 0..nsyl {
+            let s = &syl_bytes[k * syl_size..(k + 1) * syl_size];
+            self.syl_nph.push(s[syl_nph_off]);
+            let mut f = [0i16; 12];
+            for (i, v) in f.iter_mut().enumerate() {
+                *v = i16::from_le_bytes([s[4 + 2 * i], s[5 + 2 * i]]);
+            }
+            self.syl_f0.push(f);
+        }
+    }
+
     /// Build from a raw word record of the given engine build (0x300-byte records for the 2009 builds).
     pub fn from_raw_era(raw: &[u8], syls: &[Vec<u8>], era: Era) -> Word {
         if era == Era::V2014 {
@@ -331,6 +411,47 @@ pub struct PhraseResult {
     pub uids: Vec<u32>,
 }
 
+/// Reusable scratch buffers for `Selector` across synthesis requests.
+pub struct SelectorState {
+    pool: Vec<Cand>,
+    ptrs: Vec<usize>,
+    targets: Vec<Target>,
+    slots: Vec<Slot>,
+    list_a: Vec<i32>,
+    list_b: Vec<i32>,
+    word_first_target: Vec<usize>,
+    word_ntargets: Vec<i16>,
+    scratch: Vec<f32>,
+    lbuf: Vec<i32>,
+    tmp_a: Vec<i32>,
+    tmp_b: Vec<i32>,
+    tmp_acc: Vec<f32>,
+    tmp_back: Vec<i16>,
+    out_uids: Vec<u32>,
+}
+
+impl Default for SelectorState {
+    fn default() -> Self {
+        SelectorState {
+            pool: vec![Cand::default(); MAX_CANDS],
+            ptrs: (0..MAX_CANDS).collect(),
+            targets: Vec::new(),
+            slots: Vec::new(),
+            list_a: Vec::new(),
+            list_b: Vec::new(),
+            word_first_target: Vec::new(),
+            word_ntargets: Vec::new(),
+            scratch: vec![0.0; BEAM],
+            lbuf: vec![0; 0x400],
+            tmp_a: Vec::new(),
+            tmp_b: Vec::new(),
+            tmp_acc: Vec::new(),
+            tmp_back: Vec::new(),
+            out_uids: Vec::new(),
+        }
+    }
+}
+
 pub struct Selector<'a> {
     pub bank: &'a Bank,
     pub cls: &'a Classes,
@@ -361,6 +482,11 @@ pub struct Selector<'a> {
     /// 2009 class-list buffer (`TIB+0xe75fc`, count at `+0xe7aac`); persists across lookups.
     lbuf: Vec<i32>,
     lcount: i16,
+    pub(super) tmp_a: Vec<i32>,
+    pub(super) tmp_b: Vec<i32>,
+    pub(super) tmp_acc: Vec<f32>,
+    pub(super) tmp_back: Vec<i16>,
+    pub(super) out_uids: Vec<u32>,
 }
 
 impl<'a> Selector<'a> {
@@ -372,65 +498,113 @@ impl<'a> Selector<'a> {
     /// The sentence type byte (`select_phrase`'s `final_type`) is 4/5/6 for declarative / question /
     /// other in the 2009 builds, and 4 for every phrase but the last.
     pub fn new_era(bank: &'a Bank, cls: &'a Classes, cep: &'a CepDist, sd: &'a ScalarDist, era: Era) -> Selector<'a> {
-        let mut s = Self::new_lang(bank, cls, cep, sd, Lang::Eng);
-        s.era = era;
-        s.tab = Tab09::for_era(era);
-        s
+        Self::with_state(bank, cls, cep, sd, era, Lang::Eng, SelectorState::default())
     }
 
     pub fn new_lang(bank: &'a Bank, cls: &'a Classes, cep: &'a CepDist, sd: &'a ScalarDist, lang: Lang) -> Selector<'a> {
+        Self::with_state(bank, cls, cep, sd, Era::V2014, lang, SelectorState::default())
+    }
+
+    pub fn with_state(
+        bank: &'a Bank,
+        cls: &'a Classes,
+        cep: &'a CepDist,
+        sd: &'a ScalarDist,
+        era: Era,
+        lang: Lang,
+        state: SelectorState,
+    ) -> Selector<'a> {
+        let tab = if era.is_2009() { Tab09::for_era(era) } else { None };
         Selector {
             bank,
             cls,
             cep,
             sd,
-            pool: vec![Cand::default(); MAX_CANDS],
-            ptrs: (0..MAX_CANDS).collect(),
+            pool: state.pool,
+            ptrs: state.ptrs,
             history: None,
-            targets: Vec::new(),
-            slots: Vec::new(),
-            list_a: Vec::new(),
-            list_b: Vec::new(),
+            targets: state.targets,
+            slots: state.slots,
+            list_a: state.list_a,
+            list_b: state.list_b,
             final_type: 5,
-            word_first_target: Vec::new(),
-            word_ntargets: Vec::new(),
-            scratch: vec![0.0; BEAM],
+            word_first_target: state.word_first_target,
+            word_ntargets: state.word_ntargets,
+            scratch: state.scratch,
             x64: false,
             lang,
-            era: Era::V2014,
-            tab: None,
-            lbuf: vec![0; 0x400],
+            era,
+            tab,
+            lbuf: state.lbuf,
             lcount: 0,
+            tmp_a: state.tmp_a,
+            tmp_b: state.tmp_b,
+            tmp_acc: state.tmp_acc,
+            tmp_back: state.tmp_back,
+            out_uids: state.out_uids,
         }
     }
 
-    /// Start of a new request (`FUN_10025fc0` resets the pointer array).
+    pub fn into_state(self) -> SelectorState {
+        SelectorState {
+            pool: self.pool,
+            ptrs: self.ptrs,
+            targets: self.targets,
+            slots: self.slots,
+            list_a: self.list_a,
+            list_b: self.list_b,
+            word_first_target: self.word_first_target,
+            word_ntargets: self.word_ntargets,
+            scratch: self.scratch,
+            lbuf: self.lbuf,
+            tmp_a: self.tmp_a,
+            tmp_b: self.tmp_b,
+            tmp_acc: self.tmp_acc,
+            tmp_back: self.tmp_back,
+            out_uids: self.out_uids,
+        }
+    }
+
+    /// Start of a new request (`FUN_10025fc0` allocates the pool and resets the pointer array). Stale pool
+    /// records and `lbuf` entries are read within a request, so none may survive into the next one.
     pub fn reset(&mut self) {
-        self.pool = vec![Cand::default(); MAX_CANDS];
-        self.ptrs = (0..MAX_CANDS).collect();
-        self.lbuf = vec![0; 0x400];
+        self.pool.fill(Cand::default());
+        for (i, p) in self.ptrs.iter_mut().enumerate() {
+            *p = i;
+        }
+        self.targets.clear();
+        self.slots.clear();
+        self.list_a.clear();
+        self.list_b.clear();
+        self.word_first_target.clear();
+        self.word_ntargets.clear();
+        self.scratch.fill(0.0);
+        self.lbuf.fill(0);
         self.lcount = 0;
     }
 
-    fn c(&self, i: usize) -> &Cand {
+    #[inline(always)]
+    pub(super) fn c(&self, i: usize) -> &Cand {
         &self.pool[self.ptrs[i]]
     }
 
-    fn cm(&mut self, i: usize) -> &mut Cand {
+    #[inline(always)]
+    pub(super) fn cm(&mut self, i: usize) -> &mut Cand {
         let p = self.ptrs[i];
         &mut self.pool[p]
     }
 
-    fn units_in(&self, c: i32) -> i32 {
+    pub(super) fn units_in(&self, c: i32) -> i32 {
         self.cls.count[c as usize] as i32
     }
 
-    fn sum_units(&self, list: &[i32]) -> i32 {
-        list.iter().map(|&c| self.units_in(c)).sum()
+    pub(super) fn sum_units(&self, list: &[i32]) -> i32 {
+        list.iter().map(|&c| self.cls.count[c as usize] as i32).sum()
     }
 
-    fn file_domain(&self, uid: i32) -> u8 {
-        self.bank.pools[self.bank.file_idx[uid as usize] as usize].domain
+    #[inline(always)]
+    pub(super) fn file_domain(&self, uid: i32) -> u8 {
+        self.bank.domain_of_file[self.bank.file_idx[uid as usize] as usize]
     }
 
     // ------------------------------------------------------------------ sorts
@@ -651,44 +825,6 @@ impl<'a> Selector<'a> {
         }
     }
 
-    /// `us_LimitClasses30x10000` (half = 0) / `FUN_10023c70` (half = 1, 2)
-    /// (English); `FUN_1000eaa0` / `FUN_1000ec10` (Violeta, same shape): keep
-    /// at most `maxc` classes, closest first, stopping once `maxu` units are
-    /// exceeded (the class that crosses the limit is kept).
-    fn limit_classes(&mut self, src: &[i32], maxc: usize, maxu: i32, label: &[u8; 7], half: u8) -> Vec<i32> {
-        if src.len() <= maxc && self.sum_units(src) <= maxu {
-            return src.to_vec();
-        }
-        let key = self.class_key(label);
-        let mut n = 0usize;
-        for &c in src {
-            if half == 0 && n > 9999 {
-                break;
-            }
-            let d = self.key_dist(&key, &self.cls.key[c as usize], half);
-            let cm = self.cm(n);
-            cm.id = c;
-            cm.score = d as f32;
-            n += 1;
-            if half != 0 && n > 9999 {
-                break;
-            }
-        }
-        self.sort_by_score(0, n);
-        let n2 = n.min(maxc);
-        let mut out = Vec::with_capacity(n2);
-        let mut units = 0;
-        for i in 0..n2 {
-            let c = self.c(i).id;
-            out.push(c);
-            units += self.units_in(c);
-            if units > maxu {
-                break;
-            }
-        }
-        out
-    }
-
     // ------------------------------------------------------------- lookups
 
     /// `FUN_10023dc0` (English) / `us_LookupWholeClassExact` 0x1000ed60
@@ -710,11 +846,45 @@ impl<'a> Selector<'a> {
         add
     }
 
-    fn half_range(&self, key7: &[u8; 7], half: u8, plen: usize) -> Vec<i32> {
+    fn half_range_span(&self, key7: &[u8; 7], half: u8, plen: usize) -> (usize, usize) {
         let hk = half_key_lang(&self.class_key(key7), half, self.lang);
-        let (first, cnt) = self.cls.find_half_range(&hk, plen);
-        let m = (hk[0] != 0) as usize;
-        self.cls.half_order[m][first..first + cnt].iter().map(|&c| c as i32).collect()
+        self.cls.find_half_range(&hk, plen)
+    }
+
+    fn limit_classes_into(&mut self, maxc: usize, maxu: i32, label: &[u8; 7], half: u8) {
+        if self.tmp_a.len() <= maxc && self.sum_units(&self.tmp_a) <= maxu {
+            self.tmp_b.clear();
+            self.tmp_b.extend_from_slice(&self.tmp_a);
+            return;
+        }
+        let key = self.class_key(label);
+        let mut n = 0usize;
+        for i in 0..self.tmp_a.len() {
+            let c = self.tmp_a[i];
+            if half == 0 && n > 9999 {
+                break;
+            }
+            let d = self.key_dist(&key, &self.cls.key[c as usize], half);
+            let cm = self.cm(n);
+            cm.id = c;
+            cm.score = d as f32;
+            n += 1;
+            if half != 0 && n > 9999 {
+                break;
+            }
+        }
+        self.sort_by_score(0, n);
+        let n2 = n.min(maxc);
+        self.tmp_b.clear();
+        let mut units = 0;
+        for i in 0..n2 {
+            let c = self.c(i).id;
+            self.tmp_b.push(c);
+            units += self.units_in(c);
+            if units > maxu {
+                break;
+            }
+        }
     }
 
     /// `FUN_10023e70` (English) / `us_LookupClasses` dispatch + `FUN_1000ee10`
@@ -731,16 +901,19 @@ impl<'a> Selector<'a> {
             Lang::Spa => 2,
         };
         let mut plen: i32 = half_key_len(self.lang) as i32;
-        let mut range = self.half_range(key7, half, plen as usize);
-        while range.is_empty() {
+        let (mut first, mut cnt) = self.half_range_span(key7, half, plen as usize);
+        while cnt == 0 {
             if mode != 1 && plen < 6 {
                 return 0;
             }
             plen -= 1;
-            range = self.half_range(key7, half, plen as usize);
+            (first, cnt) = self.half_range_span(key7, half, plen as usize);
         }
-        let mut got = self.limit_classes(&range, 10, 10000, key7, half);
-        let mut units = self.sum_units(&got);
+        let m = (half == 2) as usize;
+        self.tmp_a.clear();
+        self.tmp_a.extend(self.cls.half_order[m][first..first + cnt].iter().map(|&c| c as i32));
+        self.limit_classes_into(10, 10000, key7, half);
+        let mut units = self.sum_units(&self.tmp_b);
         loop {
             if units > min_units || plen < 1 {
                 break;
@@ -749,12 +922,15 @@ impl<'a> Selector<'a> {
                 return 0;
             }
             plen -= 1;
-            range = self.half_range(key7, half, plen as usize);
-            got = self.limit_classes(&range, 10, 10000, key7, half);
-            units = self.sum_units(&got);
+            (first, cnt) = self.half_range_span(key7, half, plen as usize);
+            let m = (half == 2) as usize;
+            self.tmp_a.clear();
+            self.tmp_a.extend(self.cls.half_order[m][first..first + cnt].iter().map(|&c| c as i32));
+            self.limit_classes_into(10, 10000, key7, half);
+            units = self.sum_units(&self.tmp_b);
         }
-        let n = got.len() as i32;
-        self.list_a.extend(got);
+        let n = self.tmp_b.len() as i32;
+        self.list_a.extend_from_slice(&self.tmp_b);
         n
     }
 
@@ -937,15 +1113,15 @@ impl<'a> Selector<'a> {
     }
 
     fn finish_class_list(&mut self, t: usize) {
-        let mut list = self.list_b.clone();
+        let s = &mut self.slots[t];
+        s.classes.clear();
+        s.classes.extend_from_slice(&self.list_b);
         for &c in &self.list_a {
             if !self.list_b.contains(&c) {
-                list.push(c);
+                s.classes.push(c);
             }
         }
-        let s = &mut self.slots[t];
         s.n_pref_classes = self.list_b.len();
-        s.classes = list;
     }
 
     /// `us_LookupWholePhone` (0x10024060). Returns 1 when the whole phone has
@@ -975,8 +1151,9 @@ impl<'a> Selector<'a> {
             return 0;
         }
         Self::sort_unique(&mut self.list_a);
-        let a = self.list_a.clone();
-        self.list_a = self.limit_classes(&a, BEAM, 10000, &l, 0);
+        std::mem::swap(&mut self.tmp_a, &mut self.list_a);
+        self.limit_classes_into(BEAM, 10000, &l, 0);
+        std::mem::swap(&mut self.list_a, &mut self.tmp_b);
         Self::sort_unique(&mut self.list_b);
         self.finish_class_list(t);
         let units = self.sum_units(&self.slots[t].classes);
@@ -1005,9 +1182,18 @@ impl<'a> Selector<'a> {
                 r.half = 2;
                 if self.targets.len() <= t + 1 {
                     self.targets.push(r);
-                    self.slots.push(Slot::default());
                 } else {
                     self.targets[t + 1] = r;
+                }
+                if self.slots.len() <= t + 1 {
+                    self.slots.push(Slot::default());
+                } else {
+                    self.slots[t + 1].classes.clear();
+                    self.slots[t + 1].kept.clear();
+                    self.slots[t + 1].acc.clear();
+                    self.slots[t + 1].back.clear();
+                    self.slots[t + 1].n = 0;
+                    self.slots[t + 1].n_pref_classes = 0;
                 }
             }
             self.targets[t + h].idx = (self.word_ntargets[wi] as u8).wrapping_add(h as u8);
@@ -1022,9 +1208,10 @@ impl<'a> Selector<'a> {
                 self.lattice(&l, t + h, 1, words);
             }
             Self::sort_unique(&mut self.list_a);
-            let a = self.list_a.clone();
             let half = self.targets[t + h].half;
-            self.list_a = self.limit_classes(&a, BEAM, 10000, &l, half);
+            std::mem::swap(&mut self.tmp_a, &mut self.list_a);
+            self.limit_classes_into(BEAM, 10000, &l, half);
+            std::mem::swap(&mut self.list_a, &mut self.tmp_b);
             Self::sort_unique(&mut self.list_b);
             self.finish_class_list(t + h);
         }
@@ -1035,14 +1222,22 @@ impl<'a> Selector<'a> {
     fn build_targets(&mut self, words: &mut [Word], first: usize, nw: usize) -> usize {
         let mut n = 0usize;
         self.targets.clear();
-        self.slots.clear();
         for wi in first..first + nw {
             self.word_ntargets[wi] = 0;
             self.word_first_target[wi] = n;
             for k in 0..words[wi].ctx.len() {
                 if self.targets.len() <= n {
                     self.targets.push(Target::default());
+                }
+                if self.slots.len() <= n {
                     self.slots.push(Slot::default());
+                } else {
+                    self.slots[n].classes.clear();
+                    self.slots[n].kept.clear();
+                    self.slots[n].acc.clear();
+                    self.slots[n].back.clear();
+                    self.slots[n].n = 0;
+                    self.slots[n].n_pref_classes = 0;
                 }
                 let w = &words[wi];
                 let mut s = 0usize;
@@ -1074,7 +1269,6 @@ impl<'a> Selector<'a> {
             }
         }
         self.targets.truncate(n);
-        self.slots.truncate(n);
         n
     }
 
@@ -1833,47 +2027,81 @@ impl<'a> Selector<'a> {
         if self.era != Era::V2014 {
             return self.select_phrase09(words, first, nw, final_type);
         }
+        self.select_phrase_core(words, first, nw, final_type, true)
+    }
+
+    /// Fast selection for synthesis: reuses internal buffers and skips building debug `PhraseResult`.
+    pub fn select_phrase_fast(&mut self, words: &mut [Word], first: usize, nw: usize, final_type: u8) -> (&[Target], &[u32]) {
+        if self.era != Era::V2014 {
+            return self.select_phrase09_fast(words, first, nw, final_type);
+        }
+        let _ = self.select_phrase_core(words, first, nw, final_type, false);
+        (&self.targets, &self.out_uids)
+    }
+
+    fn select_phrase_core(
+        &mut self,
+        words: &mut [Word],
+        first: usize,
+        nw: usize,
+        final_type: u8,
+        debug: bool,
+    ) -> PhraseResult {
         self.final_type = final_type;
         if self.word_first_target.len() < words.len() {
             self.word_first_target.resize(words.len(), 0);
             self.word_ntargets.resize(words.len(), 0);
         }
         let mut res = PhraseResult::default();
+        self.out_uids.clear();
         let n = self.build_targets(words, first, nw);
         if n == 0 {
             return res;
         }
-        res.feats.push(self.get_candidates(0, words));
-        res.cands.push((0..self.slots[0].n).map(|i| *self.c(i)).collect());
-        res.kept_after_get.push(self.slots[0].kept.clone());
+        let f0 = self.get_candidates(0, words);
+        if debug {
+            res.feats.push(f0);
+            res.cands.push((0..self.slots[0].n).map(|i| *self.c(i)).collect());
+            res.kept_after_get.push(self.slots[0].kept.clone());
+        }
         let two = tf(0x1007c284, 0) as f64;
         let n0 = self.slots[0].n;
-        self.slots[0].acc = (0..n0).map(|i| (self.c(i).tc as f64 / two) as f32).collect();
-        self.slots[0].back = vec![0; n0];
+        self.slots[0].acc.clear();
+        self.slots[0].acc.extend((0..n0).map(|i| (self.pool[self.ptrs[i]].tc as f64 / two) as f32));
+        self.slots[0].back.clear();
+        self.slots[0].back.resize(n0, 0);
         for t in 1..n {
-            res.feats.push(self.get_candidates(t, words));
-            res.cands.push((0..self.slots[t].n).map(|i| *self.c(i)).collect());
-            res.kept_after_get.push(self.slots[t].kept.clone());
+            let ft = self.get_candidates(t, words);
+            if debug {
+                res.feats.push(ft);
+                res.cands.push((0..self.slots[t].n).map(|i| *self.c(i)).collect());
+                res.kept_after_get.push(self.slots[t].kept.clone());
+            }
             self.join_step(t, words);
             self.beam_prune(t, words);
         }
-        let mut path = vec![0i16; n];
-        path[n - 1] = argmin(&self.slots[n - 1].acc) as i16;
+        self.tmp_back.resize(n, 0);
+        self.tmp_back[n - 1] = argmin(&self.slots[n - 1].acc) as i16;
         for t in (1..n).rev() {
-            path[t - 1] = self.slots[t].back[path[t] as usize];
+            self.tmp_back[t - 1] = self.slots[t].back[self.tmp_back[t] as usize];
         }
-        res.uids = (0..n).map(|t| self.slots[t].kept[path[t] as usize] as u32).collect();
+        for t in 0..n {
+            self.out_uids.push(self.slots[t].kept[self.tmp_back[t] as usize] as u32);
+        }
         if let Some((cand_cnt, sel_cnt)) = self.history.as_mut() {
             for t in 0..n {
                 for &u in &self.slots[t].kept {
                     cand_cnt[u as usize] += 1;
                 }
-                sel_cnt[res.uids[t] as usize] += 1;
+                sel_cnt[self.out_uids[t] as usize] += 1;
             }
         }
-        res.path = path;
-        res.targets = self.targets.clone();
-        res.slots = self.slots.clone();
+        if debug {
+            res.uids = self.out_uids.clone();
+            res.path = self.tmp_back[..n].to_vec();
+            res.targets = self.targets.clone();
+            res.slots = self.slots[..n].to_vec();
+        }
         res
     }
 }

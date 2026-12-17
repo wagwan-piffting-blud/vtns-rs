@@ -33,26 +33,23 @@ fn stop(r: i32) -> bool {
 }
 
 /// The chain after the VTML dispatcher, in engine order.
-fn chain() -> Vec<Norm> {
-    use super::norm_num as n;
-    vec![
-        super::norm_sym::symbols_cp,
-        super::norm_cur::currency,
-        super::norm_url::url,
-        super::norm_time::time,
-        super::norm_date::date,
-        super::norm_phone::phone,
-        super::norm_digits::digits,
-        super::norm_addr::address,
-        n::ordinal,
-        super::norm_math::mathsym,
-        super::norm_units::units,
-        n::numword,
-        super::norm_sym::symbols,
-        super::norm_abbr::abbrev,
-        super::norm_alnum::alnum_code,
-    ]
-}
+const CHAIN: [Norm; 15] = [
+    super::norm_sym::symbols_cp,
+    super::norm_cur::currency,
+    super::norm_url::url,
+    super::norm_time::time,
+    super::norm_date::date,
+    super::norm_phone::phone,
+    super::norm_digits::digits,
+    super::norm_addr::address,
+    super::norm_num::ordinal,
+    super::norm_math::mathsym,
+    super::norm_units::units,
+    super::norm_num::numword,
+    super::norm_sym::symbols,
+    super::norm_abbr::abbrev,
+    super::norm_alnum::alnum_code,
+];
 
 /// `FUN_1004ec30`: a user-dictionary entry at the cursor. 5 when none matches.
 fn userdict(cx: &Cx, st: &mut State, cur: &mut usize) -> i32 {
@@ -115,7 +112,6 @@ pub fn normalize_tokens(fe: &Fe, st: &mut State, t: &[u8], text: usize) -> i32 {
     let base = text - st.wa.consumed() as usize;
     let cx = Cx { fe, t, base };
     let mut cur = text;
-    let chain = chain();
     loop {
         let tok: Tok;
         'round: loop {
@@ -176,7 +172,7 @@ pub fn normalize_tokens(fe: &Fe, st: &mut State, t: &[u8], text: usize) -> i32 {
                 }
             }
             // LAB_1004d9a9: the recognizers.
-            for nf in &chain {
+            for &nf in &CHAIN {
                 let r = nf(&cx, st, &mut cur, &tk);
                 if r == 1 {
                     continue 'round;
