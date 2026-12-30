@@ -64,7 +64,7 @@ fn voice_of(root: &Path, dir: &str) -> Option<Voice> {
         "paul" => ("paul", "Paul", Lang::Eng),
         "kate" => ("kate", "Kate", Lang::Eng),
         "juli" | "julie" => ("julie", "Julie", Lang::Eng),
-        "jame" => ("james", "James", Lang::Eng),
+        "jame" | "james" => ("james", "James", Lang::Eng),
         "violeta" => ("violeta", "Violeta", Lang::Spa),
         _ => return None,
     };

@@ -243,6 +243,16 @@ fn voice_dir(name: &str) -> Option<&'static str> {
     })
 }
 
+/// The voice's data-directory name spelled out in full, as the 2009 Julie
+/// install and Adobe Captivate's VoiceText installs spell it.
+fn long_dir(dir: &str) -> Option<&'static str> {
+    match dir {
+        "juli" => Some("julie"),
+        "jame" => Some("james"),
+        _ => None,
+    }
+}
+
 /// `--data` or VTPAUL_DATA as given, else the first default folder holding
 /// the voice; `Err` lists the folders searched.
 fn find_data_root(flag: Option<String>, voice: &str) -> Result<PathBuf, Vec<PathBuf>> {
@@ -256,8 +266,7 @@ fn find_data_root(flag: Option<String>, voice: &str) -> Result<PathBuf, Vec<Path
     }
     let mut tried: Vec<PathBuf> = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).into_iter().collect();
     tried.extend(vtpaul::install::default_roots());
-    // The 2009 Julie install spells its directory data-julie.
-    match tried.iter().find(|p| is_data_root(p, voice) || (voice == "juli" && is_data_root(p, "julie"))) {
+    match tried.iter().find(|p| is_data_root(p, voice) || long_dir(voice).is_some_and(|l| is_data_root(p, l))) {
         Some(p) => Ok(p.clone()),
         None => Err(tried),
     }
@@ -405,8 +414,10 @@ fn cli_main(args: &[String]) {
             usage_exit(&format!("unknown voice {} (vtpaul --ttsvoice voices lists the ids found)", name))
         }),
     };
-    // The 2009 Julie install spells its directory data-julie.
-    let voice = if voice == "juli" && !is_data_root(&root, &voice) && is_data_root(&root, "julie") { "julie" } else { voice.as_str() };
+    let voice = match long_dir(&voice) {
+        Some(l) if !is_data_root(&root, &voice) && is_data_root(&root, l) => l,
+        _ => voice.as_str(),
+    };
     if !is_data_root(&root, voice) {
         let m16 = Path::new(&format!("data-{}", voice)).join("M16");
         eprintln!("vtpaul: no voice data in {} (expected {} and data-common there; see --data)", root.display(), m16.display());
